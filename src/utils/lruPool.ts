@@ -41,18 +41,24 @@ export class LRUResourcePool<T> {
     return true;
   }
 
+  private protectedKeys = new Set<string>();
+
+  public setProtectedKeys(keys: Set<string>): void {
+    this.protectedKeys = new Set(keys);
+  }
+
   /**
-   * Prunes any cached resource NOT in the active keepSet when pool size exceeds keepCapacity.
+   * Prunes cached resources NOT in the active keepSet. Never evicts keys in keepSet
+   * or currently protected active playhead keys.
    */
   public pruneOutside(keepSet: Set<string>, keepCapacity = this.maxSize): number {
     let evicted = 0;
     for (const [key, value] of Array.from(this.map.entries())) {
-      if (this.map.size <= keepCapacity && keepSet.has(key)) continue;
-      if (!keepSet.has(key)) {
-        this.map.delete(key);
-        this.onEvict?.(key, value);
-        evicted++;
-      }
+      if (keepSet.has(key) || this.protectedKeys.has(key)) continue;
+      if (this.map.size <= keepCapacity && keepCapacity === 0) continue;
+      this.map.delete(key);
+      this.onEvict?.(key, value);
+      evicted++;
     }
     return evicted;
   }
@@ -62,6 +68,7 @@ export class LRUResourcePool<T> {
       this.onEvict?.(key, value);
     }
     this.map.clear();
+    this.protectedKeys.clear();
   }
 
   public get size(): number {
@@ -76,13 +83,27 @@ export class LRUResourcePool<T> {
     return Array.from(this.map.keys());
   }
 
+  public entries(): Array<[string, T]> {
+    return Array.from(this.map.entries());
+  }
+
   private enforceLimit(): void {
     while (this.map.size > this.maxSize) {
-      const oldestKey = this.map.keys().next().value;
-      if (oldestKey === undefined) break;
-      const oldestVal = this.map.get(oldestKey)!;
-      this.map.delete(oldestKey);
-      this.onEvict?.(oldestKey, oldestVal);
+      // Prefer evicting the oldest non-protected key so active playhead decoders are never destroyed
+      let candidateKey: string | undefined;
+      for (const key of this.map.keys()) {
+        if (!this.protectedKeys.has(key)) {
+          candidateKey = key;
+          break;
+        }
+      }
+      if (candidateKey === undefined) {
+        // All keys are currently active under the playhead; allow temporary headroom until playhead moves
+        break;
+      }
+      const oldestVal = this.map.get(candidateKey)!;
+      this.map.delete(candidateKey);
+      this.onEvict?.(candidateKey, oldestVal);
     }
   }
 }

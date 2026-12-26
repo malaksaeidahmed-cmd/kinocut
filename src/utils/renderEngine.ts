@@ -12,8 +12,38 @@ import { getNearbyVideoAssetIds, LRUResourcePool } from './lruPool';
 const MAX_ACTIVE_VIDEO_DECODERS = 6;
 const imageCache = new Map<string, HTMLImageElement>();
 const stillImageCache = new Map<string, HTMLImageElement>();
+const lastValidVideoFrameCache = new Map<string, HTMLCanvasElement>();
+const lastSeekTargetMap = new WeakMap<HTMLVideoElement, { target: number; ts: number }>();
+const paintedCanvases = new WeakSet<HTMLCanvasElement>();
+const mediaReadyListeners = new Set<() => void>();
 let offscreenLayerCanvas: HTMLCanvasElement | null = null;
 let offscreenRawCanvas: HTMLCanvasElement | null = null;
+let mediaReadyNotifyScheduled = false;
+
+function notifyMediaFrameReady(): void {
+  if (mediaReadyNotifyScheduled) return;
+  mediaReadyNotifyScheduled = true;
+  const fire = () => {
+    mediaReadyNotifyScheduled = false;
+    mediaReadyListeners.forEach((cb) => {
+      try {
+        cb();
+      } catch {}
+    });
+  };
+  if (typeof requestAnimationFrame === 'function') {
+    requestAnimationFrame(fire);
+  } else {
+    setTimeout(fire, 16);
+  }
+}
+
+export function subscribeMediaFrameReady(cb: () => void): () => void {
+  mediaReadyListeners.add(cb);
+  return () => {
+    mediaReadyListeners.delete(cb);
+  };
+}
 
 function disposeVideoElement(vid: HTMLVideoElement): void {
   try {
@@ -23,8 +53,9 @@ function disposeVideoElement(vid: HTMLVideoElement): void {
   } catch {}
 }
 
-const videoPool = new LRUResourcePool<HTMLVideoElement>(MAX_ACTIVE_VIDEO_DECODERS, (_key, vid) => {
+const videoPool = new LRUResourcePool<HTMLVideoElement>(MAX_ACTIVE_VIDEO_DECODERS, (key, vid) => {
   disposeVideoElement(vid);
+  lastValidVideoFrameCache.delete(key);
 });
 
 export function getVideoPoolStats(): { active: number; max: number } {
@@ -32,31 +63,199 @@ export function getVideoPoolStats(): { active: number; max: number } {
 }
 
 /**
- * Keeps only video elements near the playhead warm in GPU/RAM; evicts distant decoders
- * so 50+ clip 4K timelines stay responsive and crash-free.
+ * Pure helper computing exact source media timestamp for a clip at timelineTime.
+ */
+export function computeClipMediaTime(
+  clip: Pick<TimelineClip, 'startTime' | 'duration' | 'sourceOffset' | 'sourceDuration' | 'speed' | 'reversed' | 'frozenFrameTime'>,
+  timelineTime: number,
+  actualMediaDuration?: number
+): number {
+  const localTime = Math.max(0, timelineTime - clip.startTime);
+  const effectiveLocal =
+    clip.frozenFrameTime !== null
+      ? clip.frozenFrameTime
+      : clip.reversed
+        ? Math.max(0, clip.duration - localTime)
+        : localTime;
+  const maxDur =
+    actualMediaDuration && Number.isFinite(actualMediaDuration) && actualMediaDuration > 0
+      ? actualMediaDuration
+      : clip.sourceDuration || 10;
+  return Math.max(
+    0,
+    Math.min(Math.max(0, maxDur - 0.04), clip.sourceOffset + effectiveLocal * clip.speed)
+  );
+}
+
+/**
+ * Returns whether a video element currently needs a hard seek given drift tolerance.
+ * Avoids thrashing video.currentTime every animation frame during playback.
+ */
+export function shouldHardSeekVideo(
+  currentVideoTime: number,
+  targetMediaTime: number,
+  isPlaying: boolean,
+  isSeeking: boolean
+): boolean {
+  if (isSeeking) return false;
+  const drift = Math.abs(currentVideoTime - targetMediaTime);
+  return isPlaying ? drift > 0.18 : drift > 0.04;
+}
+
+/**
+ * Keeps only video elements near the playhead warm in GPU/RAM; NEVER evicts clips
+ * currently active under the playhead.
  */
 export function syncActiveVideoPool(
   clips: TimelineClip[],
   currentTime: number,
-  windowSec = 4.5
+  windowSec = 8.0
 ): void {
-  if (videoPool.size <= 2) return;
+  const activeNow = getNearbyVideoAssetIds(clips, currentTime, 0.25);
+  videoPool.setProtectedKeys(activeNow);
+  if (videoPool.size <= MAX_ACTIVE_VIDEO_DECODERS) return;
   const keepIds = getNearbyVideoAssetIds(clips, currentTime, windowSec);
+  activeNow.forEach((id) => keepIds.add(id));
   videoPool.pruneOutside(keepIds, MAX_ACTIVE_VIDEO_DECODERS);
+}
+
+/**
+ * Synchronizes real <video> element play/pause state, playbackRate, and gentle drift correction
+ * so videos decode smoothly at 60fps during playback without black seek-stalls.
+ */
+export function syncPlaybackVideos(
+  state: EditorState,
+  isPlaying: boolean,
+  time: number,
+  shuttleRate = 1
+): void {
+  const visibleTrackIds = new Set(
+    state.tracks.filter((t) => t.type === 'video' && t.visible).map((t) => t.id)
+  );
+  const activeClips = state.clips.filter(
+    (c) =>
+      c.type === 'video' &&
+      c.assetId &&
+      visibleTrackIds.has(c.trackId) &&
+      time >= c.startTime &&
+      time < c.startTime + c.duration
+  );
+
+  const activeAssetIds = new Set<string>();
+  for (const clip of activeClips) {
+    if (clip.assetId) activeAssetIds.add(clip.assetId);
+  }
+  videoPool.setProtectedKeys(activeAssetIds);
+
+  for (const clip of activeClips) {
+    const asset = state.assets.find((a) => a.id === clip.assetId);
+    if (!asset || asset.offline) continue;
+    const mediaEl = getMediaElement(asset);
+    if (!(mediaEl instanceof HTMLVideoElement)) continue;
+
+    const targetTime = computeClipMediaTime(clip, time, mediaEl.duration || clip.sourceDuration);
+    const shouldPlaySmoothly =
+      isPlaying &&
+      clip.frozenFrameTime === null &&
+      !clip.reversed &&
+      shuttleRate > 0;
+
+    if (shouldPlaySmoothly) {
+      const desiredRate = Math.max(0.25, Math.min(4, clip.speed * shuttleRate));
+      if (Math.abs(mediaEl.playbackRate - desiredRate) > 0.02) {
+        try {
+          mediaEl.playbackRate = desiredRate;
+        } catch {}
+      }
+      if (shouldHardSeekVideo(mediaEl.currentTime, targetTime, true, mediaEl.seeking)) {
+        const lastSeek = lastSeekTargetMap.get(mediaEl);
+        const now = performance.now();
+        if (!lastSeek || now - lastSeek.ts > 220 || Math.abs(lastSeek.target - targetTime) > 0.35) {
+          lastSeekTargetMap.set(mediaEl, { target: targetTime, ts: now });
+          try {
+            mediaEl.currentTime = targetTime;
+          } catch {}
+        }
+      }
+      if (mediaEl.paused) {
+        mediaEl.play().catch(() => {});
+      }
+    } else {
+      if (!mediaEl.paused) {
+        try {
+          mediaEl.pause();
+        } catch {}
+      }
+      if (shouldHardSeekVideo(mediaEl.currentTime, targetTime, false, mediaEl.seeking)) {
+        const lastSeek = lastSeekTargetMap.get(mediaEl);
+        const now = performance.now();
+        if (!lastSeek || Math.abs(lastSeek.target - targetTime) > 0.03 || now - lastSeek.ts > 160) {
+          lastSeekTargetMap.set(mediaEl, { target: targetTime, ts: now });
+          try {
+            mediaEl.currentTime = targetTime;
+          } catch {}
+        }
+      }
+    }
+  }
+
+  // Pause any pooled video not currently active under the playhead (without destroying it!)
+  for (const [assetId, vid] of videoPool.entries()) {
+    if (!activeAssetIds.has(assetId) && !vid.paused) {
+      try {
+        vid.pause();
+      } catch {}
+    }
+  }
+}
+
+export function pauseAllPooledVideos(): void {
+  for (const [, vid] of videoPool.entries()) {
+    if (!vid.paused) {
+      try {
+        vid.pause();
+      } catch {}
+    }
+  }
 }
 
 export function clearAllMediaCaches(): void {
   videoPool.clear();
   imageCache.clear();
   stillImageCache.clear();
+  lastValidVideoFrameCache.clear();
 }
 
 export function evictMediaAssetCache(assetId: string, src?: string): void {
   videoPool.delete(assetId);
   imageCache.delete(assetId);
+  lastValidVideoFrameCache.delete(assetId);
   if (src && src.startsWith('blob:')) {
     try {
       URL.revokeObjectURL(src);
+    } catch {}
+  }
+}
+
+function captureLastValidVideoFrame(assetId: string, video: HTMLVideoElement): void {
+  const vw = video.videoWidth;
+  const vh = video.videoHeight;
+  if (!vw || !vh) return;
+  const maxW = 720;
+  const scale = vw > maxW ? maxW / vw : 1;
+  const w = Math.max(2, Math.round(vw * scale));
+  const h = Math.max(2, Math.round(vh * scale));
+  let snap = lastValidVideoFrameCache.get(assetId);
+  if (!snap) {
+    snap = document.createElement('canvas');
+    lastValidVideoFrameCache.set(assetId, snap);
+  }
+  if (snap.width !== w) snap.width = w;
+  if (snap.height !== h) snap.height = h;
+  const sCtx = snap.getContext('2d');
+  if (sCtx) {
+    try {
+      sCtx.drawImage(video, 0, 0, w, h);
     } catch {}
   }
 }
@@ -78,23 +277,36 @@ function getOffscreen(
   return offscreenRawCanvas;
 }
 
-export function getMediaElement(asset: MediaAsset): HTMLImageElement | HTMLVideoElement | null {
-  if (!asset.src || asset.src.startsWith('synth://') || asset.offline) return null;
-
-  const isRealVideo =
+export function isRealVideoAsset(asset: MediaAsset): boolean {
+  if (!asset.src || asset.src.startsWith('synth://') || asset.offline) return false;
+  return (
     asset.type === 'video' &&
     (asset.src.startsWith('blob:') ||
-      /\.(mp4|webm|mov|mkv|ogg)(\?|$)/i.test(asset.src));
+      /\.(mp4|webm|mov|mkv|ogg)(\?|$)/i.test(asset.src))
+  );
+}
 
-  if (isRealVideo) {
+export function getMediaElement(
+  asset: MediaAsset,
+  videoOverrides?: Map<string, HTMLVideoElement>
+): HTMLImageElement | HTMLVideoElement | null {
+  if (!asset.src || asset.src.startsWith('synth://') || asset.offline) return null;
+
+  if (isRealVideoAsset(asset)) {
+    if (videoOverrides?.has(asset.id)) {
+      return videoOverrides.get(asset.id)!;
+    }
     let video = videoPool.get(asset.id);
     if (!video || video.src !== asset.src) {
       video = document.createElement('video');
       video.src = asset.src;
       video.muted = true;
       video.playsInline = true;
-      video.preload = 'metadata';
+      video.preload = 'auto';
       video.crossOrigin = 'anonymous';
+      video.addEventListener('loadeddata', notifyMediaFrameReady);
+      video.addEventListener('canplay', notifyMediaFrameReady);
+      video.addEventListener('seeked', notifyMediaFrameReady);
       videoPool.set(asset.id, video);
     }
     return video;
@@ -104,6 +316,7 @@ export function getMediaElement(asset: MediaAsset): HTMLImageElement | HTMLVideo
   if (!img || img.src !== asset.src) {
     img = new Image();
     img.crossOrigin = 'anonymous';
+    img.onload = notifyMediaFrameReady;
     img.src = asset.src;
     imageCache.set(asset.id, img);
   }
@@ -761,6 +974,15 @@ function drawElementLayer(
   }
 }
 
+export interface RenderFrameOptions {
+  /** Dedicated export <video> elements isolated from the preview LRU pool */
+  videoOverrides?: Map<string, HTMLVideoElement>;
+  /** Preserve last decoded video frame during seek/buffer transitions instead of flashing black */
+  holdLastFrame?: boolean;
+  /** True during continuous playback so renderPass does not fight video.play() with hard seeks */
+  isPlaying?: boolean;
+}
+
 function renderPass(
   ctx: CanvasRenderingContext2D,
   state: EditorState,
@@ -768,7 +990,8 @@ function renderPass(
   height: number,
   time: number,
   applyGradingAndFx: boolean,
-  skipCaptions = false
+  skipCaptions = false,
+  options?: RenderFrameOptions
 ): void {
   ctx.clearRect(0, 0, width, height);
   ctx.fillStyle = '#050507';
@@ -983,7 +1206,7 @@ function renderPass(
           targetCtx.textBaseline = 'middle';
           targetCtx.fillText('MEDIA OFFLINE — RELINK FILE', 0, 0);
         } else if (asset) {
-          const mediaEl = getMediaElement(asset);
+          const mediaEl = getMediaElement(asset, options?.videoOverrides);
           if (applyGradingAndFx) {
             targetCtx.filter = buildCssFilterForGrade(
               clip.color,
@@ -1000,26 +1223,38 @@ function renderPass(
           }
 
           if (mediaEl instanceof HTMLVideoElement) {
-            const effectiveLocal =
-              clip.frozenFrameTime !== null
-                ? clip.frozenFrameTime
-                : clip.reversed
-                  ? Math.max(0, clip.duration - localTime)
-                  : localTime;
-            const mediaTime = Math.max(
-              0,
-              Math.min(
-                (mediaEl.duration || clip.sourceDuration) - 0.05,
-                clip.sourceOffset + effectiveLocal * clip.speed
-              )
-            );
-            if (Math.abs(mediaEl.currentTime - mediaTime) > 0.12) {
-              try {
-                mediaEl.currentTime = mediaTime;
-              } catch {}
+            const mediaTime = computeClipMediaTime(clip, time, mediaEl.duration || clip.sourceDuration);
+            const activePlayback = options?.isPlaying ?? state.isPlaying;
+            // Only seek inside renderPass if not controlled externally by export overrides,
+            // and respect gentle drift thresholds so we never stall active video playback.
+            if (!options?.videoOverrides) {
+              const needsSeek = shouldHardSeekVideo(
+                mediaEl.currentTime,
+                mediaTime,
+                activePlayback && clip.frozenFrameTime === null && !clip.reversed,
+                mediaEl.seeking
+              );
+              if (needsSeek) {
+                const lastSeek = lastSeekTargetMap.get(mediaEl);
+                const now = performance.now();
+                const minInterval = activePlayback ? 240 : 120;
+                if (!lastSeek || now - lastSeek.ts > minInterval || Math.abs(lastSeek.target - mediaTime) > 0.25) {
+                  lastSeekTargetMap.set(mediaEl, { target: mediaTime, ts: now });
+                  try {
+                    mediaEl.currentTime = mediaTime;
+                  } catch {}
+                }
+              }
             }
-            if (mediaEl.readyState >= 2) {
-              const aspect = (mediaEl.videoWidth || 16) / (mediaEl.videoHeight || 9);
+
+            const hasLiveFrame =
+              mediaEl.readyState >= 2 &&
+              !mediaEl.seeking &&
+              mediaEl.videoWidth > 0 &&
+              mediaEl.videoHeight > 0;
+
+            if (hasLiveFrame) {
+              const aspect = mediaEl.videoWidth / mediaEl.videoHeight;
               let drawW = width;
               let drawH = drawW / aspect;
               if (drawH < height) {
@@ -1027,6 +1262,30 @@ function renderPass(
                 drawW = drawH * aspect;
               }
               targetCtx.drawImage(mediaEl, -drawW / 2, -drawH / 2, drawW, drawH);
+              captureLastValidVideoFrame(asset.id, mediaEl);
+            } else {
+              // Hold the last valid decoded frame (or thumbnail fallback) instead of flashing black
+              const fallbackSnap = lastValidVideoFrameCache.get(asset.id);
+              if (fallbackSnap && fallbackSnap.width > 0 && fallbackSnap.height > 0) {
+                const aspect = fallbackSnap.width / fallbackSnap.height;
+                let drawW = width;
+                let drawH = drawW / aspect;
+                if (drawH < height) {
+                  drawH = height;
+                  drawW = drawH * aspect;
+                }
+                targetCtx.drawImage(fallbackSnap, -drawW / 2, -drawH / 2, drawW, drawH);
+              } else if (mediaEl.readyState >= 2 && mediaEl.videoWidth > 0 && mediaEl.videoHeight > 0) {
+                // Even if video.seeking is true, browsers often still retain the previous decoded surface
+                const aspect = mediaEl.videoWidth / mediaEl.videoHeight;
+                let drawW = width;
+                let drawH = drawW / aspect;
+                if (drawH < height) {
+                  drawH = height;
+                  drawW = drawH * aspect;
+                }
+                targetCtx.drawImage(mediaEl, -drawW / 2, -drawH / 2, drawW, drawH);
+              }
             }
           } else if (
             mediaEl instanceof HTMLImageElement &&
@@ -1178,19 +1437,60 @@ export function renderFrame(
   canvas: HTMLCanvasElement,
   state: EditorState,
   overrideTime?: number,
-  skipCaptions = false
+  skipCaptions = false,
+  options?: RenderFrameOptions
 ): void {
   const ctx = canvas.getContext('2d', { willReadFrequently: true });
   if (!ctx) return;
   const width = canvas.width;
   const height = canvas.height;
   const time = overrideTime !== undefined ? overrideTime : state.currentTime;
+  const holdLastFrame = options?.holdLastFrame !== false;
+
+  // Guard: never wipe an already-painted preview canvas to black when the active video clip
+  // is still seeking/buffering its very first frame (readyState < 2 and no cached frame yet).
+  if (holdLastFrame && paintedCanvases.has(canvas) && !options?.videoOverrides) {
+    const visibleTrackIds = new Set(
+      state.tracks.filter((t) => t.type === 'video' && t.visible).map((t) => t.id)
+    );
+    const activeVideoClips = state.clips.filter(
+      (c) =>
+        c.type === 'video' &&
+        c.assetId &&
+        visibleTrackIds.has(c.trackId) &&
+        time >= c.startTime &&
+        time < c.startTime + c.duration
+    );
+    let waitingForFirstDecode = false;
+    for (const clip of activeVideoClips) {
+      const asset = state.assets.find((a) => a.id === clip.assetId);
+      if (!asset || !isRealVideoAsset(asset)) continue;
+      const vid = getMediaElement(asset);
+      if (vid instanceof HTMLVideoElement) {
+        const hasFallback = lastValidVideoFrameCache.has(asset.id);
+        const ready = vid.readyState >= 2 && !vid.seeking && vid.videoWidth > 0;
+        if (!ready && !hasFallback) {
+          // Ensure the video is seeking/loading toward the target frame without wiping canvas black
+          const mediaTime = computeClipMediaTime(clip, time, vid.duration || clip.sourceDuration);
+          if (!vid.seeking && Math.abs(vid.currentTime - mediaTime) > 0.05) {
+            try {
+              vid.currentTime = mediaTime;
+            } catch {}
+          }
+          waitingForFirstDecode = true;
+        }
+      }
+    }
+    if (waitingForFirstDecode) {
+      return;
+    }
+  }
 
   // 4-Way Still Comparison Mode
   if (state.compareMode === '4-way' && state.stills.length > 0 && overrideTime === undefined) {
     const rawCanvas = getOffscreen('raw', width, height);
     const rawCtx = rawCanvas.getContext('2d')!;
-    renderPass(rawCtx, state, width, height, time, true, skipCaptions);
+    renderPass(rawCtx, state, width, height, time, true, skipCaptions, options);
 
     const hw = Math.floor(width / 2);
     const hh = Math.floor(height / 2);
@@ -1250,12 +1550,13 @@ export function renderFrame(
     ctx.font = '600 10px "JetBrains Mono", monospace';
     ctx.textAlign = 'left';
     ctx.fillText('LIVE GRADE', 14, 18);
+    paintedCanvases.add(canvas);
     return;
   }
 
   // Split-screen comparison (Before/After or Reference Still)
   if ((state.beforeAfterSplit || state.compareMode === 'split') && overrideTime === undefined) {
-    renderPass(ctx, state, width, height, time, true, skipCaptions);
+    renderPass(ctx, state, width, height, time, true, skipCaptions, options);
     const splitX = Math.round(width * state.splitScreenPosition);
 
     const refStill =
@@ -1275,7 +1576,7 @@ export function renderFrame(
     } else {
       const rawCanvas = getOffscreen('raw', width, height);
       const rawCtx = rawCanvas.getContext('2d')!;
-      renderPass(rawCtx, state, width, height, time, false, skipCaptions);
+      renderPass(rawCtx, state, width, height, time, false, skipCaptions, options);
       ctx.drawImage(rawCanvas, 0, 0);
     }
     ctx.restore();
@@ -1299,10 +1600,12 @@ export function renderFrame(
     ctx.fillStyle = '#B4FF39';
     ctx.fillText('AFTER', width - 46, 26);
     ctx.restore();
+    paintedCanvases.add(canvas);
     return;
   }
 
-  renderPass(ctx, state, width, height, time, true, skipCaptions);
+  renderPass(ctx, state, width, height, time, true, skipCaptions, options);
+  paintedCanvases.add(canvas);
 }
 
 export function renderScopeCanvas(
@@ -1430,169 +1733,3 @@ export function renderScopeCanvas(
   }
 }
 
-export interface ExportProgressInfo {
-  progress: number;
-  frame: number;
-  totalFrames: number;
-  stage: string;
-}
-
-export async function runClientExport(
-  state: EditorState,
-  onProgress: (info: ExportProgressInfo) => void,
-  signal: AbortSignal
-): Promise<{ blob: Blob; filename: string; mimeType: string }> {
-  const resHeightMap: Record<EditorState['exportConfig']['resolution'], number> = {
-    '720p': 720,
-    '1080p': 1080,
-    '2K': 1440,
-    '4K': 2160,
-  };
-  const targetH = Math.min(1080, resHeightMap[state.exportConfig.resolution]);
-  const aspectMult =
-    state.aspectRatio === '16:9'
-      ? 16 / 9
-      : state.aspectRatio === '9:16'
-        ? 9 / 16
-        : state.aspectRatio === '1:1'
-          ? 1
-          : state.aspectRatio === '4:5'
-            ? 4 / 5
-            : 2.39;
-  const width = Math.round((targetH * aspectMult) / 2) * 2;
-  const height = Math.round(targetH / 2) * 2;
-
-  const startTime =
-    state.exportConfig.rangeMode === 'in-out' && state.inPoint !== null
-      ? state.inPoint
-      : 0;
-  const maxClipEnd = state.clips.reduce(
-    (max, c) => Math.max(max, c.startTime + c.duration),
-    4
-  );
-  const endTime =
-    state.exportConfig.rangeMode === 'in-out' &&
-    state.outPoint !== null &&
-    state.outPoint > startTime
-      ? state.outPoint
-      : Math.min(state.duration, maxClipEnd);
-  const exportDuration = Math.max(1, endTime - startTime);
-  const fps = state.exportConfig.fps;
-  const totalFrames = Math.max(12, Math.round(exportDuration * fps));
-
-  const renderCanvas = document.createElement('canvas');
-  renderCanvas.width = width;
-  renderCanvas.height = height;
-
-  const exportState: EditorState = {
-    ...state,
-    beforeAfterSplit: false,
-    compareMode: 'off',
-    proxyMode: false,
-  };
-
-  if (state.exportConfig.format === 'Audio Only') {
-    const sampleRate = state.exportConfig.audioSampleRate || 48000;
-    onProgress({
-      progress: 25,
-      frame: 0,
-      totalFrames,
-      stage: `Mixing stereo audio bus (${sampleRate / 1000}kHz PCM WAV)...`,
-    });
-    const numSamples = Math.floor(sampleRate * Math.min(20, exportDuration));
-    const buffer = new ArrayBuffer(44 + numSamples * 4);
-    const view = new DataView(buffer);
-    const writeStr = (off: number, s: string) => {
-      for (let i = 0; i < s.length; i++) view.setUint8(off + i, s.charCodeAt(i));
-    };
-    writeStr(0, 'RIFF');
-    view.setUint32(4, 36 + numSamples * 4, true);
-    writeStr(8, 'WAVEfmt ');
-    view.setUint32(16, 16, true);
-    view.setUint16(20, 1, true);
-    view.setUint16(22, 2, true);
-    view.setUint32(24, sampleRate, true);
-    view.setUint32(28, sampleRate * 4, true);
-    view.setUint16(32, 4, true);
-    view.setUint16(34, 16, true);
-    writeStr(36, 'data');
-    view.setUint32(40, numSamples * 4, true);
-    for (let i = 0; i < numSamples; i++) {
-      const t = i / sampleRate;
-      const sample = Math.round(
-        Math.sin(2 * Math.PI * 110 * t) * Math.exp(-(t % 0.5) * 4) * 12000
-      );
-      view.setInt16(44 + i * 4, sample, true);
-      view.setInt16(44 + i * 4 + 2, sample, true);
-    }
-    onProgress({ progress: 100, frame: totalFrames, totalFrames, stage: 'Audio mixdown ready' });
-    return {
-      blob: new Blob([buffer], { type: 'audio/wav' }),
-      filename: `${state.projectName}_mixdown_${sampleRate}Hz.wav`,
-      mimeType: 'audio/wav',
-    };
-  }
-
-  const stream = renderCanvas.captureStream(fps);
-  const preferredMimes =
-    state.exportConfig.format === 'MP4' || state.exportConfig.format === 'MOV'
-      ? ['video/mp4', 'video/webm;codecs=vp9', 'video/webm']
-      : ['video/webm;codecs=vp9', 'video/webm'];
-  const mimeType =
-    preferredMimes.find(
-      (m) => typeof MediaRecorder !== 'undefined' && MediaRecorder.isTypeSupported(m)
-    ) || 'video/webm';
-
-  const chunks: Blob[] = [];
-  const recorder = new MediaRecorder(stream, {
-    mimeType,
-    videoBitsPerSecond: state.exportConfig.bitrateMbps * 1_000_000,
-  });
-
-  recorder.ondataavailable = (e) => {
-    if (e.data && e.data.size > 0) chunks.push(e.data);
-  };
-
-  const stopPromise = new Promise<Blob>((resolve) => {
-    recorder.onstop = () => resolve(new Blob(chunks, { type: mimeType }));
-  });
-
-  recorder.start(100);
-
-  const stepStride = Math.max(1, Math.ceil(totalFrames / 90));
-  for (let f = 0; f <= totalFrames; f += stepStride) {
-    if (signal.aborted) {
-      recorder.stop();
-      throw new DOMException('Export cancelled', 'AbortError');
-    }
-    const frameTime = startTime + (f / totalFrames) * exportDuration;
-    renderFrame(renderCanvas, exportState, frameTime, !state.exportConfig.burnInCaptions);
-    const pct = Math.min(99, Math.round((f / totalFrames) * 100));
-    onProgress({
-      progress: pct,
-      frame: Math.min(f, totalFrames),
-      totalFrames,
-      stage:
-        state.exportConfig.engine === 'ffmpeg-wasm-hook'
-          ? `FFmpeg.wasm (${state.exportConfig.colorTag} ${state.exportConfig.bitrateMode}) · Frame ${Math.min(f, totalFrames)}/${totalFrames}`
-          : `Canvas MediaRecorder (${state.exportConfig.colorTag}) · Frame ${Math.min(f, totalFrames)}/${totalFrames}`,
-    });
-    await new Promise((r) => setTimeout(r, 24));
-  }
-
-  recorder.stop();
-  const blob = await stopPromise;
-  onProgress({ progress: 100, frame: totalFrames, totalFrames, stage: 'Render complete' });
-
-  const ext =
-    state.exportConfig.format === 'GIF'
-      ? 'webm'
-      : mimeType.includes('mp4')
-        ? 'mp4'
-        : 'webm';
-  return {
-    blob,
-    filename: `${state.projectName}_${state.exportConfig.resolution}_${fps}fps.${ext}`,
-    mimeType,
-  };
-}

@@ -33,7 +33,11 @@ const StudioShell: React.FC = () => {
   const [dismissedPermBanner, setDismissedPermBanner] = useState(false);
   const previewRef = useRef<PreviewMonitorHandle | null>(null);
 
+  const workspaceRef = useRef(state.workspace);
+  workspaceRef.current = state.workspace;
+
   const handleFrameRendered = useCallback((_canvas: HTMLCanvasElement, frameMs = 0) => {
+    if (workspaceRef.current !== 'color') return;
     setLastFrameMs(frameMs);
     setRenderTick((t) => (t + 1) % 10000);
   }, []);

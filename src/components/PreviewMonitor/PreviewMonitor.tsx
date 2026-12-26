@@ -20,7 +20,13 @@ import {
   getAspectDimensions,
   getClipPropertyValue,
 } from '../../utils/editorMath';
-import { renderFrame, syncActiveVideoPool } from '../../utils/renderEngine';
+import {
+  pauseAllPooledVideos,
+  renderFrame,
+  subscribeMediaFrameReady,
+  syncActiveVideoPool,
+  syncPlaybackVideos,
+} from '../../utils/renderEngine';
 import { audioEngine } from '../../utils/audioEngine';
 import type { AspectRatioKey, PlaybackQuality } from '../../types/editor';
 
@@ -92,15 +98,33 @@ export const PreviewMonitor = React.forwardRef<PreviewMonitorHandle, PreviewMoni
         if (document.hidden && stateRef.current.isPlaying) {
           dispatch({ type: 'TOGGLE_PLAY', playing: false });
           audioEngine.stopAll();
+          pauseAllPooledVideos();
         }
       };
       document.addEventListener('visibilitychange', onVis);
       return () => document.removeEventListener('visibilitychange', onVis);
     }, [dispatch]);
 
-    // Playback RAF loop (zero idle CPU when paused)
+    // Repaint Preview Monitor immediately whenever any <video> or <img> finishes decoding or seeking
+    useEffect(() => {
+      return subscribeMediaFrameReady(() => {
+        const canvas = canvasRef.current;
+        if (!canvas) return;
+        const t0 = performance.now();
+        renderFrame(canvas, stateRef.current, undefined, false, {
+          isPlaying: stateRef.current.isPlaying,
+          holdLastFrame: true,
+        });
+        const frameMs = performance.now() - t0;
+        onFrameRendered?.(canvas, frameMs);
+      });
+    }, [onFrameRendered]);
+
+    // Playback RAF loop (zero idle CPU when paused; plays real <video> elements cleanly without black seeks)
     useEffect(() => {
       if (!state.isPlaying) {
+        pauseAllPooledVideos();
+        syncPlaybackVideos(stateRef.current, false, stateRef.current.currentTime, 1);
         audioEngine.syncPlayback(
           false,
           state.currentTime,
@@ -112,6 +136,10 @@ export const PreviewMonitor = React.forwardRef<PreviewMonitorHandle, PreviewMoni
         );
         return;
       }
+
+      // Immediately start active <video> playback synchronously upon Play
+      syncActiveVideoPool(stateRef.current.clips, stateRef.current.currentTime);
+      syncPlaybackVideos(stateRef.current, true, stateRef.current.currentTime, stateRef.current.shuttleRate);
 
       let rafId = 0;
       let lastTs = performance.now();
@@ -127,9 +155,12 @@ export const PreviewMonitor = React.forwardRef<PreviewMonitorHandle, PreviewMoni
           dispatch({ type: 'SET_TIME', time: nextTime < 0 ? 0 : s.duration });
           dispatch({ type: 'TOGGLE_PLAY', playing: false });
           audioEngine.stopAll();
+          pauseAllPooledVideos();
           return;
         }
 
+        syncActiveVideoPool(s.clips, nextTime);
+        syncPlaybackVideos(s, true, nextTime, s.shuttleRate);
         dispatch({ type: 'SET_TIME', time: nextTime });
         audioEngine.syncPlayback(
           true,
@@ -147,6 +178,7 @@ export const PreviewMonitor = React.forwardRef<PreviewMonitorHandle, PreviewMoni
       return () => {
         cancelAnimationFrame(rafId);
         audioEngine.stopAll();
+        pauseAllPooledVideos();
       };
     }, [state.isPlaying, state.shuttleRate, dispatch]);
 
@@ -154,14 +186,22 @@ export const PreviewMonitor = React.forwardRef<PreviewMonitorHandle, PreviewMoni
     useEffect(() => {
       const canvas = canvasRef.current;
       if (!canvas) return;
+      const s = stateRef.current;
       const t0 = performance.now();
-      syncActiveVideoPool(stateRef.current.clips, stateRef.current.currentTime);
-      renderFrame(canvas, stateRef.current);
+      syncActiveVideoPool(s.clips, s.currentTime);
+      if (!s.isPlaying) {
+        syncPlaybackVideos(s, false, s.currentTime, s.shuttleRate);
+      }
+      renderFrame(canvas, s, undefined, false, {
+        isPlaying: s.isPlaying,
+        holdLastFrame: true,
+      });
       const frameMs = performance.now() - t0;
       onFrameRendered?.(canvas, frameMs);
     }, [
       state.projectId,
       state.currentTime,
+      state.isPlaying,
       state.clips,
       state.tracks,
       state.assets,
@@ -182,13 +222,19 @@ export const PreviewMonitor = React.forwardRef<PreviewMonitorHandle, PreviewMoni
     useEffect(() => {
       const t1 = setTimeout(() => {
         if (canvasRef.current) {
-          renderFrame(canvasRef.current, stateRef.current);
+          renderFrame(canvasRef.current, stateRef.current, undefined, false, {
+            isPlaying: stateRef.current.isPlaying,
+            holdLastFrame: true,
+          });
           onFrameRendered?.(canvasRef.current, 0);
         }
       }, 350);
       const t2 = setTimeout(() => {
         if (canvasRef.current) {
-          renderFrame(canvasRef.current, stateRef.current);
+          renderFrame(canvasRef.current, stateRef.current, undefined, false, {
+            isPlaying: stateRef.current.isPlaying,
+            holdLastFrame: true,
+          });
           onFrameRendered?.(canvasRef.current, 0);
         }
       }, 1100);

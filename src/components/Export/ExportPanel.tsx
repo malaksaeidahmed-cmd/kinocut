@@ -1,10 +1,11 @@
-import React, { useRef, useState } from 'react';
+import React, { useMemo, useRef, useState } from 'react';
 import {
   Captions,
   CheckCircle2,
   Download,
   FileCode2,
   Film,
+  Info,
   ListPlus,
   Play,
   Trash2,
@@ -16,7 +17,12 @@ import {
   generateEdlFromClips,
   generateSrtFromClips,
 } from '../../utils/editorMath';
-import { runClientExport, type ExportProgressInfo } from '../../utils/renderEngine';
+import {
+  computeExportRange,
+  runClientExport,
+  selectSupportedExportFormat,
+  type ExportProgressInfo,
+} from '../../utils/exportEngine';
 import type { ExportConfig, RenderJob } from '../../types/editor';
 
 interface ExportPanelProps {
@@ -52,19 +58,27 @@ export const ExportPanel: React.FC<ExportPanelProps> = ({ isModal = false, onClo
 
   const [rendering, setRendering] = useState(false);
   const [progressInfo, setProgressInfo] = useState<ExportProgressInfo | null>(null);
-  const [downloadResult, setDownloadResult] = useState<{ url: string; filename: string; sizeMB: string } | null>(null);
+  const [downloadResult, setDownloadResult] = useState<{
+    url: string;
+    filename: string;
+    sizeMB: string;
+    mimeType: string;
+  } | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const abortRef = useRef<AbortController | null>(null);
+  const previewCanvasRef = useRef<HTMLCanvasElement | null>(null);
 
-  const exportDuration =
-    cfg.rangeMode === 'in-out' &&
-    state.inPoint !== null &&
-    state.outPoint !== null &&
-    state.outPoint > state.inPoint
-      ? state.outPoint - state.inPoint
-      : Math.max(2, state.clips.reduce((m, c) => Math.max(m, c.startTime + c.duration), 6));
-
+  const exportRange = useMemo(
+    () => computeExportRange(state),
+    [state.exportConfig.rangeMode, state.inPoint, state.outPoint, state.clips, state.duration]
+  );
+  const exportDuration = exportRange.duration;
   const estSizeMB = estimateExportSizeMB(cfg, exportDuration);
+
+  const formatSupport = useMemo(
+    () => selectSupportedExportFormat(cfg.format, true),
+    [cfg.format]
+  );
 
   const handleStartRender = async () => {
     setErrorMsg(null);
@@ -75,13 +89,33 @@ export const ExportPanel: React.FC<ExportPanelProps> = ({ isModal = false, onClo
     const controller = new AbortController();
     abortRef.current = controller;
     setRendering(true);
-    setProgressInfo({ progress: 2, frame: 0, totalFrames: 1, stage: 'Initializing render pipeline...' });
+    setProgressInfo({
+      progress: 1,
+      frame: 0,
+      totalFrames: Math.max(1, Math.round(exportDuration * cfg.fps)),
+      elapsedSec: 0,
+      totalDurationSec: exportDuration,
+      stage: isAr ? 'جاري تجهيز مقاطع الفيديو...' : 'Preparing & pre-rolling video sources...',
+    });
 
     try {
-      const result = await runClientExport(state, (info) => setProgressInfo(info), controller.signal);
+      const result = await runClientExport(
+        state,
+        (info) => setProgressInfo(info),
+        controller.signal,
+        { previewCanvas: () => previewCanvasRef.current }
+      );
+      if (!result.blob || result.blob.size === 0) {
+        throw new Error('Export produced an empty video blob (0 bytes).');
+      }
       const url = URL.createObjectURL(result.blob);
-      const sizeMB = (result.blob.size / (1024 * 1024)).toFixed(2);
-      setDownloadResult({ url, filename: result.filename, sizeMB });
+      const sizeMB = Math.max(0.01, result.blob.size / (1024 * 1024)).toFixed(2);
+      setDownloadResult({
+        url,
+        filename: result.filename,
+        sizeMB,
+        mimeType: result.mimeType,
+      });
     } catch (err) {
       if ((err as Error).name !== 'AbortError') {
         setErrorMsg((err as Error).message || 'Render failed in this browser.');
@@ -119,7 +153,8 @@ export const ExportPanel: React.FC<ExportPanelProps> = ({ isModal = false, onClo
               jobId: job.id,
               patch: { progress: info.progress },
             }),
-          jobController.signal
+          jobController.signal,
+          { previewCanvas: () => previewCanvasRef.current }
         );
         const url = URL.createObjectURL(res.blob);
         dispatch({
@@ -130,7 +165,7 @@ export const ExportPanel: React.FC<ExportPanelProps> = ({ isModal = false, onClo
             progress: 100,
             downloadUrl: url,
             filename: res.filename,
-            sizeMB: (res.blob.size / (1024 * 1024)).toFixed(2),
+            sizeMB: Math.max(0.01, res.blob.size / (1024 * 1024)).toFixed(2),
           },
         });
       } catch {
@@ -480,18 +515,58 @@ export const ExportPanel: React.FC<ExportPanelProps> = ({ isModal = false, onClo
           </div>
         </div>
 
-        {/* Progress Bar */}
+        {/* Browser Format Fallback Notice (shown cleanly when MP4/MOV/GIF falls back to .webm or .mp4) */}
+        {(formatSupport.fallbackNoteEn || formatSupport.fallbackNoteAr) && (
+          <div
+            data-testid="export-format-note"
+            className="flex items-start gap-2 px-3 py-2 rounded-md bg-[#1A1812] border border-amber-400/30 text-[11px] text-[#E4DFD3]"
+          >
+            <Info className="w-3.5 h-3.5 text-amber-400 shrink-0 mt-0.5" />
+            <span>{isAr ? formatSupport.fallbackNoteAr : formatSupport.fallbackNoteEn}</span>
+          </div>
+        )}
+
+        {/* Progress Bar + Real-Time Export Frame Preview Canvas */}
         {progressInfo && (
-          <div className="space-y-2 p-3 rounded-md bg-[#16161E] border border-[#2A2A34]">
-            <div className="flex items-center justify-between text-[11.5px]">
-              <span className="text-[#D4D4DC]">{progressInfo.stage}</span>
-              <span className="font-mono tabular-nums text-[#B4FF39]">{progressInfo.progress}%</span>
-            </div>
-            <div className="w-full h-2 rounded-full bg-[#0B0B0D] overflow-hidden">
+          <div className="p-3 rounded-md bg-[#16161E] border border-[#2A2A34] flex items-center gap-3.5">
+            {cfg.format !== 'Audio Only' && (
+              <div className="w-[128px] aspect-video rounded overflow-hidden bg-black border border-[#2C2C38] shrink-0 flex items-center justify-center">
+                <canvas
+                  ref={previewCanvasRef}
+                  width={320}
+                  height={180}
+                  data-testid="export-preview-canvas"
+                  className="w-full h-full object-contain block"
+                />
+              </div>
+            )}
+            <div className="flex-1 min-w-0 space-y-2">
+              <div className="flex items-center justify-between gap-2 text-[11.5px]">
+                <span className="text-[#D4D4DC] truncate">{progressInfo.stage}</span>
+                <span className="font-mono tabular-nums text-[#B4FF39] shrink-0">
+                  {progressInfo.progress}%
+                </span>
+              </div>
+              <div className="w-full h-2 rounded-full bg-[#0B0B0D] overflow-hidden">
+                <div
+                  style={{ width: `${progressInfo.progress}%` }}
+                  className="h-full bg-[#B4FF39] transition-all duration-150"
+                />
+              </div>
               <div
-                style={{ width: `${progressInfo.progress}%` }}
-                className="h-full bg-[#B4FF39] transition-all duration-150"
-              />
+                dir="ltr"
+                className="flex items-center justify-between text-[10.5px] font-mono tabular-nums text-[#8E8E9B]"
+              >
+                <span>
+                  Frame {progressInfo.frame} / {progressInfo.totalFrames}
+                </span>
+                {progressInfo.totalDurationSec !== undefined && (
+                  <span>
+                    {(progressInfo.elapsedSec ?? 0).toFixed(1)}s /{' '}
+                    {progressInfo.totalDurationSec.toFixed(1)}s
+                  </span>
+                )}
+              </div>
             </div>
           </div>
         )}
@@ -500,7 +575,10 @@ export const ExportPanel: React.FC<ExportPanelProps> = ({ isModal = false, onClo
 
         {/* Download Ready Card */}
         {downloadResult && (
-          <div className="flex items-center justify-between p-3 rounded-md bg-[#172113] border border-[#B4FF39]/40">
+          <div
+            data-testid="export-complete-card"
+            className="flex items-center justify-between p-3 rounded-md bg-[#172113] border border-[#B4FF39]/40"
+          >
             <div className="flex items-center gap-2.5 min-w-0">
               <CheckCircle2 className="w-4 h-4 text-[#B4FF39] shrink-0" />
               <div className="min-w-0">
@@ -508,7 +586,7 @@ export const ExportPanel: React.FC<ExportPanelProps> = ({ isModal = false, onClo
                   {downloadResult.filename}
                 </div>
                 <div className="text-[10.5px] font-mono text-[#A6D65B]">
-                  Rendered client-side · {downloadResult.sizeMB} MB
+                  Rendered client-side · {downloadResult.sizeMB} MB · {downloadResult.mimeType}
                 </div>
               </div>
             </div>

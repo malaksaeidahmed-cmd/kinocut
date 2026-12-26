@@ -55,18 +55,21 @@ export const Timeline: React.FC<{ compact?: boolean }> = ({ compact = false }) =
   const pxPerSec = state.zoom;
   const lanesWidth = Math.max(960, Math.ceil(state.duration * pxPerSec) + 180);
 
-  // Compact live stereo VU meter in toolbar
+  const currentTimeRef = useRef(state.currentTime);
+  currentTimeRef.current = state.currentTime;
+
+  // Compact live stereo VU meter in toolbar (depends only on isPlaying, never re-runs every frame)
   useEffect(() => {
     if (!state.isPlaying) {
-      setVu({ left: 0.06, right: 0.06 });
+      setVu((prev) => (prev.left === 0.06 && prev.right === 0.06 ? prev : { left: 0.06, right: 0.06 }));
       return;
     }
     const id = setInterval(() => {
-      const lv = audioEngine.getVuLevels(true, state.currentTime);
+      const lv = audioEngine.getVuLevels(true, currentTimeRef.current);
       setVu({ left: lv.left, right: lv.right });
     }, 90);
     return () => clearInterval(id);
-  }, [state.isPlaying, state.currentTime]);
+  }, [state.isPlaying]);
 
   // Dismiss context menu on global click
   useEffect(() => {

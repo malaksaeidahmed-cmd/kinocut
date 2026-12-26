@@ -29,6 +29,12 @@ import {
 import { LRUResourcePool, getNearbyVideoAssetIds } from './lruPool';
 import { serializeEditorProject, formatBytes } from './projectDB';
 import { createEmptyProjectState } from './demoProject';
+import { computeClipMediaTime, shouldHardSeekVideo } from './renderEngine';
+import {
+  computeExportDimensions,
+  computeExportRange,
+  selectSupportedExportFormat,
+} from './exportEngine';
 import type { TimelineClip, Keyframe } from '../types/editor';
 
 function makeTestClip(overrides: Partial<TimelineClip> = {}): TimelineClip {
@@ -331,4 +337,73 @@ test('serializeEditorProject strips ephemeral blob URLs and preserves builtin as
   assert.equal(formatBytes(2.5 * 1024 * 1024), '2.5 MB');
   assert.equal(formatBytes(1.5 * 1024 * 1024 * 1024), '1.50 GB');
 });
+
+test('LRUResourcePool never evicts protected active playhead keys', () => {
+  const evicted: string[] = [];
+  const pool = new LRUResourcePool<string>(2, (key) => evicted.push(key));
+  pool.set('active-clip', 'vid-active');
+  pool.setProtectedKeys(new Set(['active-clip']));
+  pool.set('bg-1', 'vid-1');
+  pool.set('bg-2', 'vid-2');
+  assert.deepEqual(evicted, ['bg-1']);
+  assert.equal(pool.get('active-clip'), 'vid-active');
+  pool.pruneOutside(new Set(['bg-2']));
+  assert.equal(pool.get('active-clip'), 'vid-active');
+});
+
+test('shouldHardSeekVideo avoids thrashing video.currentTime during active playback', () => {
+  // Small drift during playback (<= 0.18s) must NOT hard-seek
+  assert.equal(shouldHardSeekVideo(10.0, 10.12, true, false), false);
+  // Larger drift during playback (> 0.18s) triggers gentle correction
+  assert.equal(shouldHardSeekVideo(10.0, 10.25, true, false), true);
+  // Never re-seek while video is already seeking
+  assert.equal(shouldHardSeekVideo(10.0, 15.0, true, true), false);
+  assert.equal(shouldHardSeekVideo(10.0, 15.0, false, true), false);
+  // Paused scrubbing uses tighter accuracy threshold (> 0.04s)
+  assert.equal(shouldHardSeekVideo(10.0, 10.08, false, false), true);
+
+  const clip = makeTestClip({ startTime: 5, duration: 20, sourceOffset: 2, sourceDuration: 60, speed: 1 });
+  assert.equal(computeClipMediaTime(clip, 15, 60), 12);
+});
+
+test('computeExportRange preserves full 60s timeline duration and respects In/Out bounds', () => {
+  const state = createEmptyProjectState({ name: 'Long_Cut' });
+  state.clips = [makeTestClip({ startTime: 0, duration: 62.5, sourceDuration: 62.5 })];
+  state.duration = 62.5;
+
+  const fullRange = computeExportRange(state);
+  assert.equal(fullRange.startTime, 0);
+  assert.equal(fullRange.endTime, 62.5);
+  assert.equal(fullRange.duration, 62.5);
+
+  const ioState = {
+    ...state,
+    inPoint: 10,
+    outPoint: 25,
+    exportConfig: { ...state.exportConfig, rangeMode: 'in-out' as const },
+  };
+  const ioRange = computeExportRange(ioState);
+  assert.equal(ioRange.startTime, 10);
+  assert.equal(ioRange.endTime, 25);
+  assert.equal(ioRange.duration, 15);
+});
+
+test('computeExportDimensions and selectSupportedExportFormat handle 4K and MOV/MP4 fallbacks', () => {
+  assert.deepEqual(computeExportDimensions('16:9', '4K'), { width: 3840, height: 2160 });
+  assert.deepEqual(computeExportDimensions('9:16', '1080p'), { width: 608, height: 1080 });
+
+  const movFallback = selectSupportedExportFormat('MOV', true, (m) => m.startsWith('video/webm'));
+  assert.equal(movFallback.extension, 'webm');
+  assert.equal(movFallback.isFallbackToWebm, true);
+  assert.ok(movFallback.fallbackNoteEn && movFallback.fallbackNoteEn.includes('.webm'));
+
+  const mp4Native = selectSupportedExportFormat('MP4', true, (m) => m.startsWith('video/mp4'));
+  assert.equal(mp4Native.extension, 'mp4');
+  assert.equal(mp4Native.isFallbackToWebm, false);
+  assert.equal(mp4Native.fallbackNoteEn, null);
+
+  const wavFmt = selectSupportedExportFormat('Audio Only', true);
+  assert.equal(wavFmt.extension, 'wav');
+});
+
 
