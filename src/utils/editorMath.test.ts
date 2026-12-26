@@ -1,0 +1,242 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  formatTimecode,
+  evaluateEasing,
+  interpolateKeyframes,
+  evaluateExpressionDelta,
+  sampleCurvePoints,
+  splitClipAtTime,
+  rippleDeleteClip,
+  findSnapTime,
+  estimateExportSizeMB,
+  generateSrtFromClips,
+  generateEdlFromClips,
+  parseCubeLutText,
+  createDefaultAudio,
+  createDefaultColorGrade,
+  createDefaultEffects,
+  createDefaultTransform,
+} from './editorMath';
+import { parseSrtOrVtt } from './srtParser';
+import {
+  detectSilenceSegments,
+  detectBeatTimestamps,
+  detectSceneCutIndices,
+  computeColorMatchPatch,
+  translateCaptionFallback,
+} from './audioAnalysis';
+import type { TimelineClip, Keyframe } from '../types/editor';
+
+function makeTestClip(overrides: Partial<TimelineClip> = {}): TimelineClip {
+  return {
+    id: 'clip-1',
+    trackId: 'track-v1',
+    name: 'Test Clip',
+    type: 'video',
+    startTime: 2,
+    duration: 6,
+    sourceOffset: 0,
+    sourceDuration: 10,
+    speed: 1,
+    speedRamp: 'constant',
+    opticalFlow: false,
+    reversed: false,
+    frozenFrameTime: null,
+    transform: createDefaultTransform(),
+    color: createDefaultColorGrade(),
+    effects: createDefaultEffects(),
+    audio: createDefaultAudio(),
+    transitionIn: { type: 'none', duration: 0 },
+    transitionOut: { type: 'none', duration: 0 },
+    keyframes: {},
+    colorTag: '#38BDF8',
+    ...overrides,
+  };
+}
+
+test('formatTimecode formats hours, minutes, seconds, and frames accurately', () => {
+  assert.equal(formatTimecode(0, 24), '00:00:00:00');
+  assert.equal(formatTimecode(1.5, 24), '00:00:01:12');
+  assert.equal(formatTimecode(65.25, 24), '00:01:05:06');
+  assert.equal(formatTimecode(-4, 30), '00:00:00:00');
+});
+
+test('evaluateEasing handles linear and cubic bezier presets within [0, 1]', () => {
+  assert.equal(evaluateEasing(0.5, 'linear'), 0.5);
+  assert.equal(evaluateEasing(0.5, 'ease-in'), 0.125);
+  assert.equal(evaluateEasing(0.5, 'ease-out'), 0.875);
+  assert.equal(evaluateEasing(0.5, 'ease-in-out'), 0.5);
+  assert.ok(evaluateEasing(0.25, 'ease-in-out') < 0.25);
+  assert.ok(evaluateEasing(0.75, 'ease-in-out') > 0.75);
+});
+
+test('interpolateKeyframes clamps boundaries and interpolates smoothly', () => {
+  const kfs: Keyframe[] = [
+    { id: 'k1', time: 1, value: 100, easing: 'linear' },
+    { id: 'k2', time: 3, value: 200, easing: 'linear' },
+  ];
+  assert.equal(interpolateKeyframes(kfs, 0, 50), 100);
+  assert.equal(interpolateKeyframes(kfs, 2, 50), 150);
+  assert.equal(interpolateKeyframes(kfs, 5, 50), 200);
+  assert.equal(interpolateKeyframes(undefined, 2, 75), 75);
+});
+
+test('evaluateExpressionDelta computes procedural deltas for wiggle, pulse, and beat-sync', () => {
+  assert.equal(evaluateExpressionDelta('none', 'scale', 1.2, 5), 0);
+  assert.notEqual(evaluateExpressionDelta('wiggle', 'x', 0.4, 5), 0);
+  assert.ok(evaluateExpressionDelta('beat-sync', 'scale', 0.01, 5) > 0);
+});
+
+test('sampleCurvePoints interpolates piecewise RGB curve points cleanly', () => {
+  const pts = [
+    { x: 0, y: 0 },
+    { x: 0.5, y: 0.75 },
+    { x: 1, y: 1 },
+  ];
+  assert.equal(sampleCurvePoints(pts, 0.25), 0.375);
+  assert.equal(sampleCurvePoints(pts, 0.5), 0.75);
+  assert.equal(sampleCurvePoints(pts, 0.75), 0.875);
+});
+
+test('splitClipAtTime splits duration, offsets, and partitions keyframes', () => {
+  const clip = makeTestClip({
+    startTime: 2,
+    duration: 6,
+    sourceOffset: 1,
+    keyframes: {
+      opacity: [
+        { id: 'a', time: 1, value: 50, easing: 'linear' },
+        { id: 'b', time: 4, value: 100, easing: 'linear' },
+      ],
+    },
+  });
+  const res = splitClipAtTime(clip, 5, 'clip-2');
+  assert.ok(res !== null);
+  const [left, right] = res!;
+  assert.equal(left.startTime, 2);
+  assert.equal(left.duration, 3);
+  assert.equal(right.id, 'clip-2');
+  assert.equal(right.startTime, 5);
+  assert.equal(right.duration, 3);
+  assert.equal(right.sourceOffset, 4);
+  assert.equal(left.keyframes.opacity?.length, 1);
+  assert.equal(right.keyframes.opacity?.[0].time, 1);
+});
+
+test('splitClipAtTime rejects splits outside clip bounds', () => {
+  const clip = makeTestClip({ startTime: 2, duration: 4 });
+  assert.equal(splitClipAtTime(clip, 2.05, 'x'), null);
+  assert.equal(splitClipAtTime(clip, 6.5, 'x'), null);
+});
+
+test('rippleDeleteClip removes target and shifts subsequent clips on same track only', () => {
+  const c1 = makeTestClip({ id: 'c1', trackId: 'v1', startTime: 0, duration: 4 });
+  const c2 = makeTestClip({ id: 'c2', trackId: 'v1', startTime: 4, duration: 3 });
+  const c3 = makeTestClip({ id: 'c3', trackId: 'v2', startTime: 4, duration: 3 });
+  const next = rippleDeleteClip([c1, c2, c3], 'c1');
+  assert.equal(next.length, 2);
+  assert.equal(next.find((c) => c.id === 'c2')?.startTime, 0);
+  assert.equal(next.find((c) => c.id === 'c3')?.startTime, 4);
+});
+
+test('findSnapTime magnetically snaps to nearby playhead and clip edges', () => {
+  const c1 = makeTestClip({ id: 'c1', startTime: 0, duration: 5 });
+  assert.equal(findSnapTime(5.12, [c1], 'moving', 10, 0.25), 5);
+  assert.equal(findSnapTime(9.88, [c1], 'moving', 10, 0.25), 10);
+  assert.equal(findSnapTime(7.2, [c1], 'moving', 10, 0.25), 7.2);
+});
+
+test('estimateExportSizeMB scales with resolution, codec, bitrateMode, and format', () => {
+  const base = {
+    resolution: '1080p' as const,
+    fps: 30 as const,
+    format: 'MP4' as const,
+    codec: 'H.264' as const,
+    bitrateMbps: 16,
+    bitrateMode: 'VBR' as const,
+    audioSampleRate: 48000 as const,
+    colorTag: 'Rec.709' as const,
+    burnInCaptions: true,
+    rangeMode: 'full' as const,
+    engine: 'browser-mediarecorder' as const,
+  };
+  const size1080 = estimateExportSizeMB(base, 10);
+  const size4kProRes = estimateExportSizeMB({ ...base, resolution: '4K', format: 'MOV', codec: 'ProRes', bitrateMode: 'CBR' }, 10);
+  const sizeAudio = estimateExportSizeMB({ ...base, format: 'Audio Only' }, 10);
+  assert.ok(size4kProRes > size1080);
+  assert.ok(sizeAudio < size1080);
+});
+
+test('generateSrtFromClips and generateEdlFromClips produce valid broadcast outputs', () => {
+  const txt = makeTestClip({
+    id: 't1',
+    type: 'text',
+    startTime: 1.5,
+    duration: 2.5,
+    text: {
+      content: 'NIGHT IN TOKYO',
+      template: 'cinematic-title',
+      fontFamily: 'Plus Jakarta Sans',
+      fontSize: 48,
+      fontWeight: 700,
+      color: '#FFFFFF',
+      strokeColor: '#000000',
+      strokeWidth: 0,
+      shadowBlur: 12,
+      backgroundColor: '#000000',
+      backgroundOpacity: 0,
+      letterSpacing: 6,
+      lineHeight: 1.2,
+      animation: 'fade-up',
+    },
+  });
+  const srt = generateSrtFromClips([txt]);
+  assert.match(srt, /00:00:01,500 --> 00:00:04,000/);
+  assert.match(srt, /NIGHT IN TOKYO/);
+
+  const vid = makeTestClip({ id: 'v1', name: 'Shot_01.mp4', startTime: 0, duration: 4 });
+  const edl = generateEdlFromClips('Nocturne', [vid], 24);
+  assert.match(edl, /TITLE: Nocturne/);
+  assert.match(edl, /FROM CLIP NAME: Shot_01\.mp4/);
+});
+
+test('parseCubeLutText parses valid RGB triplets into balanced channel gains', () => {
+  const cube = `TITLE "Warm Film"\nLUT_3D_SIZE 2\n0.1 0.05 0.02\n0.9 0.7 0.5\n`;
+  const parsed = parseCubeLutText('Warm Film.cube', cube);
+  assert.equal(parsed.name, 'Warm Film.cube');
+  assert.ok(parsed.rGain > parsed.bGain);
+});
+
+test('parseSrtOrVtt parses Arabic and English SRT and WebVTT captions accurately', () => {
+  const srt = `1\n00:00:00,500 --> 00:00:02,750\nأهلاً بكم في كينو كات\n\n2\n00:00:03,000 --> 00:00:05,200\nShot on 4K Anamorphic\n`;
+  const parsed = parseSrtOrVtt(srt);
+  assert.equal(parsed.length, 2);
+  assert.equal(parsed[0].startTime, 0.5);
+  assert.equal(parsed[0].endTime, 2.75);
+  assert.equal(parsed[0].text, 'أهلاً بكم في كينو كات');
+  assert.equal(parsed[1].startTime, 3);
+});
+
+test('audioAnalysis detects silence, beats, scene cuts, color match, and translates captions', () => {
+  const wave = [0.6, 0.7, 0.02, 0.01, 0.02, 0.01, 0.85, 0.2, 0.9, 0.1];
+  const silences = detectSilenceSegments(wave, 5, -24, 0.5);
+  assert.equal(silences.length, 1);
+  assert.ok(silences[0].duration >= 1.5);
+
+  const beats = detectBeatTimestamps(wave, 0, 5, 0.7, 0.4);
+  assert.ok(beats.length >= 2);
+
+  const cuts = detectSceneCutIndices([
+    [0.8, 0.1, 0.1],
+    [0.78, 0.12, 0.1],
+    [0.1, 0.2, 0.7],
+  ], 0.5);
+  assert.deepEqual(cuts, [2]);
+
+  const match = computeColorMatchPatch([200, 150, 100], [100, 120, 180]);
+  assert.ok((match.exposure ?? 0) > 0);
+  assert.ok((match.temperature ?? 0) > 0);
+
+  assert.equal(translateCaptionFallback('MIDNIGHT RAIN IN TOKYO STREETS', 'ar'), 'مطر منتصف الليل في شوارع طوكيو');
+});

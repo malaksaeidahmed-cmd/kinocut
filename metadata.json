@@ -1,0 +1,6 @@
+{
+  "name": "KinoCut Studio",
+  "description": "Browser-based non-linear video editor with multi-track timeline, keyframe animation, DaVinci-style color grading, audio mixing, VFX, and client-side rendering.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

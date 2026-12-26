@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="en" class="dark">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>KinoCut Studio — Cinema Non-Linear Video Editor</title>
+    <meta name="description" content="Professional browser-based non-linear video editor with multi-track timeline, DaVinci-style color grading, RGB/HSL curves, live scopes, audio bus mixer, Arabic/RTL typography, and client-side rendering." />
+    <meta name="theme-color" content="#0B0B0D" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <meta name="apple-mobile-web-app-title" content="KinoCut" />
+    <link rel="manifest" href="/manifest.json" />
+    <link rel="icon" type="image/svg+xml" href="/icon.svg" />
+    <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+    <link rel="canonical" href="https://editor.islamsaeid.me/" />
+
+    <!-- OpenGraph & Twitter Social Cards -->
+    <meta property="og:type" content="website" />
+    <meta property="og:url" content="https://editor.islamsaeid.me/" />
+    <meta property="og:site_name" content="KinoCut Studio" />
+    <meta property="og:title" content="KinoCut Studio — Cinema Non-Linear Video Editor" />
+    <meta property="og:description" content="Edit multi-track video, grade with color wheels & RGB/HSL curves, mix audio buses, style Arabic/RTL captions, and render directly in your browser." />
+    <meta property="og:locale" content="en_US" />
+    <meta property="og:locale:alternate" content="ar_EG" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:title" content="KinoCut Studio — Cinema Non-Linear Video Editor" />
+    <meta name="twitter:description" content="Edit multi-track video, grade with color wheels & RGB/HSL curves, mix audio buses, style Arabic/RTL captions, and render directly in your browser." />
+
+    <!-- Structured Data (Schema.org WebApplication) -->
+    <script type="application/ld+json">
+      {
+        "@context": "https://schema.org",
+        "@type": "WebApplication",
+        "name": "KinoCut Studio",
+        "url": "https://editor.islamsaeid.me/",
+        "applicationCategory": "MultimediaApplication",
+        "operatingSystem": "All",
+        "inLanguage": ["en", "ar"],
+        "description": "Browser-based non-linear video editor with multi-track timeline, DaVinci-style color grading, audio bus mixer, Arabic/RTL typography, and client-side rendering.",
+        "offers": {
+          "@type": "Offer",
+          "price": "0",
+          "priceCurrency": "USD"
+        }
+      }
+    </script>
+
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link href="https://fonts.googleapis.com/css2?family=Bebas+Neue&family=Cairo:wght@400;600;700;800&family=IBM+Plex+Sans+Arabic:wght@400;600;700&family=JetBrains+Mono:wght@400;500;600&family=Montserrat:wght@500;700;800&family=Plus+Jakarta+Sans:wght@400;500;600;700&family=Tajawal:wght@500;700&display=swap" rel="stylesheet" />
+  </head>
+  <body class="bg-[#0B0B0D] text-[#F4F4F6] antialiased selection:bg-[#B4FF39]/30 selection:text-[#B4FF39] overflow-hidden">
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>
