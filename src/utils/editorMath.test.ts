@@ -35,6 +35,12 @@ import {
   computeExportRange,
   selectSupportedExportFormat,
 } from './exportEngine';
+import {
+  formatEtaSeconds,
+  resolveEffectiveExportEngine,
+  selectH264CodecCandidates,
+} from './webCodecsExporter';
+import { computeWaveformPeaksSync, mediaWorkerPool } from './workerPool';
 import type { TimelineClip, Keyframe } from '../types/editor';
 
 function makeTestClip(overrides: Partial<TimelineClip> = {}): TimelineClip {
@@ -405,5 +411,83 @@ test('computeExportDimensions and selectSupportedExportFormat handle 4K and MOV/
   const wavFmt = selectSupportedExportFormat('Audio Only', true);
   assert.equal(wavFmt.extension, 'wav');
 });
+
+test('WebCodecs H.264 codec selector, ETA formatter, and default engine routing work accurately', () => {
+  // 4K prefers High Profile Level 5.1 (avc1.640033)
+  assert.equal(selectH264CodecCandidates(3840, 2160)[0], 'avc1.640033');
+  // 1080p prefers Main Profile Level 4.2 (avc1.4d002a)
+  assert.equal(selectH264CodecCandidates(1920, 1080)[0], 'avc1.4d002a');
+  // 720p prefers Baseline/Constrained Level 3.1 (avc1.42001f)
+  assert.equal(selectH264CodecCandidates(1280, 720)[0], 'avc1.42001f');
+
+  assert.equal(formatEtaSeconds(0), '0s');
+  assert.equal(formatEtaSeconds(12.4), '13s');
+  assert.equal(formatEtaSeconds(125), '2m 05s');
+
+  // When WebCodecs is supported and engine is webcodecs-mp4, keep hardware path for MP4/MOV
+  assert.equal(
+    resolveEffectiveExportEngine({ engine: 'webcodecs-mp4', format: 'MP4' }, true),
+    'webcodecs-mp4'
+  );
+  assert.equal(
+    resolveEffectiveExportEngine({ engine: 'webcodecs-mp4', format: 'MOV' }, true),
+    'webcodecs-mp4'
+  );
+  assert.equal(
+    resolveEffectiveExportEngine({ engine: 'ffmpeg-wasm-hook', format: 'MP4' }, true),
+    'ffmpeg-wasm-hook'
+  );
+  // Audio Only always uses direct WAV encoder path
+  assert.equal(
+    resolveEffectiveExportEngine({ engine: 'webcodecs-mp4', format: 'Audio Only' }, true),
+    'browser-mediarecorder'
+  );
+  // When WebCodecs is unsupported, gracefully fall back to MediaRecorder
+  assert.equal(
+    resolveEffectiveExportEngine({ engine: 'webcodecs-mp4', format: 'MP4' }, false),
+    'browser-mediarecorder'
+  );
+  // Respect explicit MediaRecorder choice
+  assert.equal(
+    resolveEffectiveExportEngine({ engine: 'browser-mediarecorder', format: 'MP4' }, true),
+    'browser-mediarecorder'
+  );
+});
+
+test('mediaWorkerPool computes waveform peaks, silences, beats, and scene cuts asynchronously', async () => {
+  const samples = new Float32Array(2048);
+  for (let i = 0; i < samples.length; i++) {
+    samples[i] = Math.sin((i / samples.length) * Math.PI * 16) * (i > 1024 ? 0.9 : 0.2);
+  }
+  const peaks = computeWaveformPeaksSync(samples, 32);
+  assert.equal(peaks.length, 32);
+  assert.ok(peaks[24] > peaks[4]);
+
+  const progressSeen: number[] = [];
+  const asyncPeaks = await mediaWorkerPool.computeWaveformPeaks(samples, 16, (p) =>
+    progressSeen.push(p)
+  );
+  assert.equal(asyncPeaks.length, 16);
+  assert.ok(progressSeen.includes(100));
+
+  const wave = [0.7, 0.8, 0.01, 0.01, 0.01, 0.01, 0.9, 0.2, 0.88, 0.1];
+  const silences = await mediaWorkerPool.detectSilence(wave, 5, -24, 0.5);
+  assert.equal(silences.length, 1);
+
+  const beats = await mediaWorkerPool.detectBeats(wave, 2, 5, 0.7, 0.4);
+  assert.ok(beats.length >= 2);
+  assert.ok(beats[0] >= 2);
+
+  const cuts = await mediaWorkerPool.detectSceneCuts(
+    [
+      [0.85, 0.1, 0.05],
+      [0.8, 0.15, 0.05],
+      [0.1, 0.15, 0.75],
+    ],
+    0.5
+  );
+  assert.deepEqual(cuts, [2]);
+});
+
 
 

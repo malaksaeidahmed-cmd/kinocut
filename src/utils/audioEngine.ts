@@ -1,6 +1,7 @@
 import type { AudioBusMixer, MediaAsset, TimelineClip, TimelineTrack } from '../types/editor';
 import { dbToLinearGain, getClipPropertyValue } from './editorMath';
 import { getCachedWaveform, saveCachedWaveform } from './projectDB';
+import { mediaWorkerPool } from './workerPool';
 
 interface ActiveVoice {
   clipId: string;
@@ -114,24 +115,8 @@ class NleAudioEngine {
       const arr = await file.arrayBuffer();
       const decoded = await ctx.decodeAudioData(arr);
       const channel = decoded.getChannelData(0);
-      const blockSize = Math.max(1, Math.floor(channel.length / bins));
-      const waveform: number[] = [];
-      const CHUNK_BINS = 24;
-
-      for (let i = 0; i < bins; i++) {
-        let peak = 0;
-        const start = i * blockSize;
-        const stride = Math.max(4, Math.floor(blockSize / 256));
-        for (let j = 0; j < blockSize && start + j < channel.length; j += stride) {
-          const val = Math.abs(channel[start + j]);
-          if (val > peak) peak = val;
-        }
-        waveform.push(Number(Math.max(0.03, Math.min(1, peak)).toFixed(3)));
-        // Yield every chunk so UI & scrubbing remain 60fps responsive
-        if ((i + 1) % CHUNK_BINS === 0 && i + 1 < bins) {
-          await new Promise<void>((r) => setTimeout(r, 0));
-        }
-      }
+      // Offload heavy downsampling to dedicated Web Worker (zero main-thread jank)
+      const waveform = await mediaWorkerPool.computeWaveformPeaks(channel, bins);
       if (assetId) {
         await saveCachedWaveform(assetId, waveform, decoded.duration);
       }

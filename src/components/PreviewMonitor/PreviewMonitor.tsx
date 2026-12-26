@@ -13,6 +13,7 @@ import {
   Ruler,
   RotateCw,
   Video,
+  Zap,
 } from 'lucide-react';
 import { useEditor } from '../../store/editorStore';
 import {
@@ -70,9 +71,16 @@ export const PreviewMonitor = React.forwardRef<PreviewMonitorHandle, PreviewMoni
       origRot: number;
     } | null>(null);
 
-    const qualityHeight =
+    const baseQualityHeight =
       QUALITY_OPTIONS.find((q) => q.id === state.playbackQuality)?.height ?? 720;
-    const dims = getAspectDimensions(state.aspectRatio, qualityHeight);
+    // Smart Auto-Proxy: drop internal canvas resolution during playback in Smooth Scrub mode,
+    // and automatically restore 1:1 Full Resolution the moment playback pauses (and always on export).
+    const isAutoProxyActive = state.proxyMode && state.isPlaying;
+    const effectiveHeight = isAutoProxyActive
+      ? Math.max(360, Math.round(baseQualityHeight * 0.5))
+      : baseQualityHeight;
+    const dims = getAspectDimensions(state.aspectRatio, effectiveHeight);
+    const isAr = state.language === 'ar';
 
     useImperativeHandle(ref, () => ({
       captureAnnotation: () => {
@@ -146,7 +154,7 @@ export const PreviewMonitor = React.forwardRef<PreviewMonitorHandle, PreviewMoni
 
       const tick = (now: number) => {
         if (document.hidden) return;
-        const dt = Math.min(0.1, (now - lastTs) / 1000);
+        const dt = Math.max(0, Math.min(0.1, (now - lastTs) / 1000));
         lastTs = now;
         const s = stateRef.current;
         const nextTime = s.currentTime + dt * s.shuttleRate;
@@ -427,6 +435,34 @@ export const PreviewMonitor = React.forwardRef<PreviewMonitorHandle, PreviewMoni
                 </option>
               ))}
             </select>
+
+            <button
+              type="button"
+              data-testid="auto-proxy-toggle"
+              aria-pressed={state.proxyMode}
+              onClick={() => dispatch({ type: 'TOGGLE_PROXY_MODE' })}
+              title={
+                isAr
+                  ? 'تمرير سلس: يخفض الدقة أثناء التشغيل ويعيد الدقة الكاملة 1:1 عند الإيقاف والتصدير'
+                  : 'Smart Auto-Proxy: lowers preview resolution during playback and restores 1:1 Full Quality when paused or exporting'
+              }
+              className={`inline-flex items-center gap-1 px-2 py-1 rounded text-[11px] font-medium whitespace-nowrap cursor-pointer transition-colors border ${
+                state.proxyMode
+                  ? 'bg-[#B4FF39]/15 text-[#B4FF39] border-[#B4FF39]/45'
+                  : 'bg-[#19191F] text-[#A8A8B6] border-[#2A2A34] hover:text-[#F4F4F6]'
+              }`}
+            >
+              <Zap className="w-3 h-3 shrink-0" />
+              <span>
+                {state.proxyMode
+                  ? isAr
+                    ? 'تمرير سلس'
+                    : 'Smooth Scrub'
+                  : isAr
+                    ? 'جودة كاملة'
+                    : 'Full Quality'}
+              </span>
+            </button>
           </div>
 
           {/* Visual Guides & Comparison Controls */}

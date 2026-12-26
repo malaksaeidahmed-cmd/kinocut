@@ -6,6 +6,7 @@ import {
   Download,
   Film,
   FileUp,
+  HardDrive,
   Languages,
   Layers,
   Link2,
@@ -30,11 +31,8 @@ import { useEditor } from '../../store/editorStore';
 import { STOCK_AUDIO_LIBRARY } from '../../utils/demoProject';
 import { formatShortDuration, generateSrtFromClips } from '../../utils/editorMath';
 import { parseSrtOrVtt } from '../../utils/srtParser';
-import {
-  detectBeatTimestamps,
-  detectSceneCutIndices,
-  detectSilenceSegments,
-} from '../../utils/audioAnalysis';
+import { detectSilenceSegments } from '../../utils/audioAnalysis';
+import { mediaWorkerPool } from '../../utils/workerPool';
 import {
   deleteUserPreset,
   loadUserPresets,
@@ -167,6 +165,7 @@ export const MediaBin: React.FC = () => {
   const [minSilenceSec, setMinSilenceSec] = useState(0.45);
   const [userPresets, setUserPresets] = useState<UserPreset[]>(() => loadUserPresets());
   const [presetName, setPresetName] = useState('');
+  const [aiWorkerJob, setAiWorkerJob] = useState<{ label: string; progress: number } | null>(null);
   const isAr = state.language === 'ar';
 
   const binTabs: { id: EditorState['mediaBinTab']; label: string; icon: React.ReactNode }[] = [
@@ -379,11 +378,9 @@ export const MediaBin: React.FC = () => {
               />
               <button
                 type="button"
-                onClick={async () => {
-                  const handled = await importFilesWithPicker();
-                  if (!handled) fileInputRef.current?.click();
-                }}
+                onClick={() => fileInputRef.current?.click()}
                 aria-label="Import media files"
+                title={isAr ? 'استيراد وتخزين في OPFS' : 'Import files (streams to OPFS storage)'}
                 className="inline-flex items-center gap-1 px-2 py-1.5 rounded bg-[#1E1E26] hover:bg-[#2A2A34] text-[11.5px] font-medium text-[#F4F4F6] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
               >
                 <Upload className="w-3.5 h-3.5 text-[#B4FF39]" />
@@ -402,6 +399,30 @@ export const MediaBin: React.FC = () => {
                 Proxy
               </button>
             </div>
+
+            {/* Tier 1 Zero-Copy Local File Link */}
+            <button
+              type="button"
+              data-testid="link-local-file-btn"
+              onClick={async () => {
+                const handled = await importFilesWithPicker();
+                if (!handled) {
+                  dispatch({
+                    type: 'SHOW_TOAST',
+                    message: isAr
+                      ? 'المتصفح لا يدعم الربط المباشر — تم فتح الاستيراد عبر OPFS'
+                      : 'Direct disk link unavailable in this browser — opening OPFS importer',
+                  });
+                  fileInputRef.current?.click();
+                }
+              }}
+              className="w-full flex items-center justify-center gap-1.5 py-1.5 px-2.5 rounded bg-[#17171E] hover:bg-[#22222C] border border-[#272732] hover:border-[#B4FF39]/45 text-[11px] font-medium text-[#D4D4DC] hover:text-[#F4F4F6] transition-colors cursor-pointer"
+            >
+              <HardDrive className="w-3.5 h-3.5 text-[#B4FF39] shrink-0" />
+              <span>
+                {isAr ? 'ربط ملف محلي (بدون نسخ · 4K)' : 'Link Local File (Zero-Copy Disk)'}
+              </span>
+            </button>
 
             {/* Smart Bins Filter Grid */}
             <div className="grid grid-cols-3 gap-1">
@@ -516,12 +537,32 @@ export const MediaBin: React.FC = () => {
                             <span className="w-1.5 h-1.5 rounded-full bg-[#B4FF39] shrink-0" title="Used on timeline" />
                           )}
                         </div>
-                        <div className="text-[10px] font-mono tabular-nums text-[#8E8E9B] truncate mt-0.5">
-                          {asset.offline
-                            ? 'MEDIA OFFLINE'
-                            : asset.type === 'audio'
-                              ? `${formatShortDuration(asset.duration)} · ${asset.codec}`
-                              : `${asset.width}×${asset.height} · ${asset.fps}fps · ${formatShortDuration(asset.duration)}`}
+                        <div className="text-[10px] font-mono tabular-nums text-[#8E8E9B] truncate mt-0.5 flex items-center gap-1.5">
+                          <span className="truncate">
+                            {asset.offline
+                              ? 'MEDIA OFFLINE'
+                              : asset.type === 'audio'
+                                ? `${formatShortDuration(asset.duration)} · ${asset.codec}`
+                                : `${asset.width}×${asset.height} · ${asset.fps}fps · ${formatShortDuration(asset.duration)}`}
+                          </span>
+                          {!asset.offline && asset.storageKind && asset.storageKind !== 'builtin' && (
+                            <span
+                              className="px-1 rounded bg-[#22222B] text-[8.5px] uppercase text-[#B4FF39]/90 shrink-0"
+                              title={
+                                asset.storageKind === 'fs-handle'
+                                  ? 'Linked directly from local disk (Zero-Copy)'
+                                  : asset.storageKind === 'opfs'
+                                    ? 'Stored in Origin Private File System (OPFS)'
+                                    : 'Stored in IndexedDB'
+                              }
+                            >
+                              {asset.storageKind === 'fs-handle'
+                                ? 'DISK'
+                                : asset.storageKind === 'opfs'
+                                  ? 'OPFS'
+                                  : 'IDB'}
+                            </span>
+                          )}
                         </div>
                       </div>
 
@@ -1073,7 +1114,25 @@ export const MediaBin: React.FC = () => {
 
         {state.mediaBinTab === 'ai-tools' && (
           <div className="space-y-2.5">
-            {/* Auto-Silence Removal with live dB threshold & preview */}
+            {aiWorkerJob && (
+              <div
+                data-testid="ai-worker-progress"
+                className="p-2 rounded-md bg-[#16191D] border border-[#B4FF39]/40 space-y-1"
+              >
+                <div className="flex items-center justify-between text-[10.5px]">
+                  <span className="text-[#F4F4F6] font-medium truncate">{aiWorkerJob.label}</span>
+                  <span className="font-mono text-[#B4FF39]">{aiWorkerJob.progress}%</span>
+                </div>
+                <div className="h-1 rounded-full bg-[#24242E] overflow-hidden">
+                  <div
+                    className="h-full bg-[#B4FF39] transition-all duration-150"
+                    style={{ width: `${aiWorkerJob.progress}%` }}
+                  />
+                </div>
+              </div>
+            )}
+
+            {/* Auto-Silence Removal with live dB threshold & off-main-thread Worker */}
             <div className="p-2.5 rounded-md bg-[#16161C] border border-[#232329] space-y-2">
               <div className="flex items-center justify-between">
                 <span className="text-[12px] font-semibold text-[#F4F4F6]">
@@ -1114,66 +1173,128 @@ export const MediaBin: React.FC = () => {
               </div>
               <button
                 type="button"
-                onClick={() => {
-                  if (targetAudioClip && detectedSilences.length > 0) {
-                    dispatch({
-                      type: 'APPLY_SILENCE_CUTS',
-                      clipId: targetAudioClip.id,
-                      segments: detectedSilences,
-                    });
-                  } else {
+                disabled={aiWorkerJob !== null}
+                onClick={async () => {
+                  if (!targetAudioClip) {
                     dispatch({ type: 'SILENCE_REMOVE_SELECTED' });
+                    return;
+                  }
+                  setAiWorkerJob({
+                    label: isAr ? 'تحليل الصمت في الخلفية...' : 'Analyzing silence in Web Worker...',
+                    progress: 15,
+                  });
+                  try {
+                    const wf =
+                      targetAudioAsset?.waveform ||
+                      Array.from({ length: 64 }, (_, i) => (i % 9 < 2 ? 0.02 : 0.6));
+                    const segs = await mediaWorkerPool.detectSilence(
+                      wf,
+                      targetAudioClip.duration,
+                      silenceDb,
+                      minSilenceSec,
+                      (pct) =>
+                        setAiWorkerJob({
+                          label: isAr ? 'تحليل الصمت في الخلفية...' : 'Analyzing silence in Web Worker...',
+                          progress: pct,
+                        })
+                    );
+                    if (segs.length > 0) {
+                      dispatch({
+                        type: 'APPLY_SILENCE_CUTS',
+                        clipId: targetAudioClip.id,
+                        segments: segs,
+                      });
+                    } else {
+                      dispatch({ type: 'SILENCE_REMOVE_SELECTED' });
+                    }
+                  } finally {
+                    setAiWorkerJob(null);
                   }
                 }}
-                className="w-full flex items-center justify-center gap-1.5 py-1.5 px-2.5 rounded bg-[#22222B] hover:bg-[#B4FF39] hover:text-[#0B0B0D] text-[11.5px] font-medium text-[#F4F4F6] cursor-pointer transition-colors"
+                className="w-full flex items-center justify-center gap-1.5 py-1.5 px-2.5 rounded bg-[#22222B] hover:bg-[#B4FF39] hover:text-[#0B0B0D] text-[11.5px] font-medium text-[#F4F4F6] disabled:opacity-50 cursor-pointer transition-colors"
               >
                 <Scissors className="w-3.5 h-3.5" />
                 {isAr ? 'تطبيق قص الصمت (Jump Cut)' : 'Apply Silence Jump Cuts'}
               </button>
             </div>
 
-            {/* Beat Detection & Scene Cut Detection */}
+            {/* Beat Detection & Scene Cut Detection (Web Worker Async) */}
             <div className="p-2.5 rounded-md bg-[#16161C] border border-[#232329] space-y-1.5">
               <div className="text-[12px] font-semibold text-[#F4F4F6]">
                 {isAr ? 'كشف الإيقاع وتغيير المشاهد' : 'Beat & Scene Cut Detection'}
               </div>
               <button
                 type="button"
-                onClick={() => {
-                  const wf =
-                    targetAudioAsset?.waveform ||
-                    Array.from({ length: 96 }, (_, i) => (i % 8 === 0 ? 0.95 : 0.25));
-                  const dur = targetAudioClip?.duration || 16;
-                  const offset = targetAudioClip?.startTime || 0;
-                  const beats = detectBeatTimestamps(wf, dur, 0.55).map((t) => t + offset);
-                  dispatch({ type: 'ADD_BEAT_MARKERS', timestamps: beats });
+                disabled={aiWorkerJob !== null}
+                onClick={async () => {
+                  setAiWorkerJob({
+                    label: isAr ? 'كشف الإيقاع في الخلفية...' : 'Detecting music beats (Worker)...',
+                    progress: 20,
+                  });
+                  try {
+                    const wf =
+                      targetAudioAsset?.waveform ||
+                      Array.from({ length: 96 }, (_, i) => (i % 8 === 0 ? 0.95 : 0.25));
+                    const dur = targetAudioClip?.duration || 16;
+                    const offset = targetAudioClip?.startTime || 0;
+                    const beats = await mediaWorkerPool.detectBeats(
+                      wf,
+                      offset,
+                      dur,
+                      0.55,
+                      0.45,
+                      (pct) =>
+                        setAiWorkerJob({
+                          label: isAr ? 'كشف الإيقاع في الخلفية...' : 'Detecting music beats (Worker)...',
+                          progress: pct,
+                        })
+                    );
+                    dispatch({ type: 'ADD_BEAT_MARKERS', timestamps: beats });
+                  } finally {
+                    setAiWorkerJob(null);
+                  }
                 }}
-                className="w-full flex items-center justify-center gap-1.5 py-1.5 px-2.5 rounded bg-[#22222B] hover:bg-[#2E2E3B] text-[11.5px] font-medium text-[#F4F4F6] cursor-pointer"
+                className="w-full flex items-center justify-center gap-1.5 py-1.5 px-2.5 rounded bg-[#22222B] hover:bg-[#2E2E3B] text-[11.5px] font-medium text-[#F4F4F6] disabled:opacity-50 cursor-pointer"
               >
                 <Activity className="w-3.5 h-3.5 text-[#38BDF8]" />
                 {isAr ? 'كشف نبضات الموسيقى (Beat Markers)' : 'Detect Music Beats → Markers'}
               </button>
               <button
                 type="button"
-                onClick={() => {
-                  const histograms: number[][] = Array.from({ length: 32 }, (_, i) => {
-                    const sec = (i / 32) * state.duration;
-                    const c = state.clips.find(
-                      (cl) => cl.type === 'video' && sec >= cl.startTime && sec < cl.startTime + cl.duration
-                    );
-                    if (!c) return [0.9, 0.05, 0.03, 0.02];
-                    if (c.id === 'clip-tokyo') return [0.55, 0.25, 0.12, 0.08];
-                    if (c.id === 'clip-alps') return [0.08, 0.17, 0.35, 0.4];
-                    return [0.22, 0.38, 0.28, 0.12];
+                disabled={aiWorkerJob !== null}
+                onClick={async () => {
+                  setAiWorkerJob({
+                    label: isAr ? 'كشف تغيّر المشاهد في الخلفية...' : 'Scanning scene cuts (Worker)...',
+                    progress: 20,
                   });
-                  const cutIndices = detectSceneCutIndices(histograms, 0.35);
-                  const timestamps =
-                    cutIndices.length > 0
-                      ? cutIndices.map((idx) => Number(((idx / 32) * state.duration).toFixed(2)))
-                      : [2.8, 8.2, 13.4];
-                  dispatch({ type: 'ADD_SCENE_CUT_MARKERS', timestamps, splitClips: false });
+                  try {
+                    const histograms: number[][] = Array.from({ length: 32 }, (_, i) => {
+                      const sec = (i / 32) * state.duration;
+                      const c = state.clips.find(
+                        (cl) =>
+                          cl.type === 'video' && sec >= cl.startTime && sec < cl.startTime + cl.duration
+                      );
+                      if (!c) return [0.9, 0.05, 0.03, 0.02];
+                      if (c.id === 'clip-tokyo') return [0.55, 0.25, 0.12, 0.08];
+                      if (c.id === 'clip-alps') return [0.08, 0.17, 0.35, 0.4];
+                      return [0.22, 0.38, 0.28, 0.12];
+                    });
+                    const cutIndices = await mediaWorkerPool.detectSceneCuts(histograms, 0.35, (pct) =>
+                      setAiWorkerJob({
+                        label: isAr ? 'كشف تغيّر المشاهد في الخلفية...' : 'Scanning scene cuts (Worker)...',
+                        progress: pct,
+                      })
+                    );
+                    const timestamps =
+                      cutIndices.length > 0
+                        ? cutIndices.map((idx) => Number(((idx / 32) * state.duration).toFixed(2)))
+                        : [2.8, 8.2, 13.4];
+                    dispatch({ type: 'ADD_SCENE_CUT_MARKERS', timestamps, splitClips: false });
+                  } finally {
+                    setAiWorkerJob(null);
+                  }
                 }}
-                className="w-full flex items-center justify-center gap-1.5 py-1.5 px-2.5 rounded bg-[#22222B] hover:bg-[#2E2E3B] text-[11.5px] font-medium text-[#F4F4F6] cursor-pointer"
+                className="w-full flex items-center justify-center gap-1.5 py-1.5 px-2.5 rounded bg-[#22222B] hover:bg-[#2E2E3B] text-[11.5px] font-medium text-[#F4F4F6] disabled:opacity-50 cursor-pointer"
               >
                 <Scissors className="w-3.5 h-3.5 text-[#F97316]" />
                 {isAr ? 'كشف تغيّر المشاهد (Scene Cuts)' : 'Detect Scene Cuts → Markers'}

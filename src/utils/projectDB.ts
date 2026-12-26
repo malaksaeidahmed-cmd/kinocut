@@ -62,10 +62,103 @@ export interface StoredMediaRecord {
   name: string;
   mimeType: string;
   size: number;
-  kind: 'blob' | 'fs-handle';
+  kind: 'blob' | 'fs-handle' | 'opfs';
   blob?: Blob;
   handle?: FSFileHandleLike;
+  opfsFileName?: string;
   savedAt: number;
+}
+
+const OPFS_MEDIA_DIR = 'kinocut-media';
+
+interface OpfsFileWritable {
+  write: (data: Blob | BufferSource | string) => Promise<void>;
+  close: () => Promise<void>;
+}
+
+interface OpfsFileHandle {
+  getFile: () => Promise<File>;
+  createWritable?: () => Promise<OpfsFileWritable>;
+}
+
+interface OpfsDirHandle {
+  getDirectoryHandle: (name: string, opts?: { create?: boolean }) => Promise<OpfsDirHandle>;
+  getFileHandle: (name: string, opts?: { create?: boolean }) => Promise<OpfsFileHandle>;
+  removeEntry: (name: string, opts?: { recursive?: boolean }) => Promise<void>;
+}
+
+export function isOpfsSupported(): boolean {
+  return (
+    typeof navigator !== 'undefined' &&
+    typeof navigator.storage !== 'undefined' &&
+    typeof (navigator.storage as unknown as { getDirectory?: unknown }).getDirectory === 'function'
+  );
+}
+
+async function getOpfsMediaDir(create = true): Promise<OpfsDirHandle | null> {
+  if (!isOpfsSupported()) return null;
+  try {
+    const root = await (
+      navigator.storage as unknown as { getDirectory: () => Promise<OpfsDirHandle> }
+    ).getDirectory();
+    return await root.getDirectoryHandle(OPFS_MEDIA_DIR, { create });
+  } catch {
+    return null;
+  }
+}
+
+function sanitizeOpfsName(assetId: string): string {
+  return `${assetId.replace(/[^a-zA-Z0-9_-]/g, '_')}.bin`;
+}
+
+async function writeFileToOPFS(assetId: string, file: File): Promise<string | null> {
+  try {
+    const dir = await getOpfsMediaDir(true);
+    if (!dir) return null;
+    const fileName = sanitizeOpfsName(assetId);
+    const handle = await dir.getFileHandle(fileName, { create: true });
+    if (typeof handle.createWritable !== 'function') return null;
+    const writable = await handle.createWritable();
+    // Stream directly to disk without reading multi-GB files into JS RAM
+    if (typeof file.stream === 'function' && writable instanceof WritableStream) {
+      await file.stream().pipeTo(writable);
+    } else {
+      await writable.write(file);
+      await writable.close();
+    }
+    return fileName;
+  } catch {
+    return null;
+  }
+}
+
+async function readFileFromOPFS(fileName: string): Promise<File | null> {
+  try {
+    const dir = await getOpfsMediaDir(false);
+    if (!dir) return null;
+    const handle = await dir.getFileHandle(fileName, { create: false });
+    return await handle.getFile();
+  } catch {
+    return null;
+  }
+}
+
+async function deleteFileFromOPFS(fileName: string): Promise<void> {
+  try {
+    const dir = await getOpfsMediaDir(false);
+    if (!dir) return;
+    await dir.removeEntry(fileName);
+  } catch {}
+}
+
+async function clearOPFS(): Promise<void> {
+  if (!isOpfsSupported()) return;
+  try {
+    const root = await (
+      navigator.storage as unknown as { getDirectory: () => Promise<OpfsDirHandle> }
+    ).getDirectory();
+    await root.removeEntry(OPFS_MEDIA_DIR, { recursive: true });
+  } catch {}
 }
 
 export interface StoredWaveformRecord {
@@ -272,9 +365,10 @@ export async function duplicateProjectInDB(id: string): Promise<StoredProjectRec
 
 export async function deleteProjectFromDB(id: string): Promise<void> {
   await txPromise(STORE_PROJECTS, 'readwrite', (s) => s.delete(id));
-  // Clean up orphaned media blobs belonging exclusively to this project
+  // Clean up orphaned media blobs & OPFS files belonging exclusively to this project
   try {
     const db = await openDB();
+    const opfsToDelete: string[] = [];
     await new Promise<void>((resolve, reject) => {
       const tx = db.transaction([STORE_MEDIA, STORE_WAVEFORMS], 'readwrite');
       const mediaStore = tx.objectStore(STORE_MEDIA);
@@ -284,6 +378,9 @@ export async function deleteProjectFromDB(id: string): Promise<void> {
       req.onsuccess = () => {
         const items = (req.result || []) as StoredMediaRecord[];
         for (const item of items) {
+          if (item.kind === 'opfs' && item.opfsFileName) {
+            opfsToDelete.push(item.opfsFileName);
+          }
           mediaStore.delete(item.assetId);
           wfStore.delete(item.assetId);
         }
@@ -291,6 +388,7 @@ export async function deleteProjectFromDB(id: string): Promise<void> {
       tx.oncomplete = () => resolve();
       tx.onerror = () => reject(tx.error);
     });
+    await Promise.all(opfsToDelete.map((name) => deleteFileFromOPFS(name)));
   } catch {}
   if (getLastActiveProjectId() === id) {
     setLastActiveProjectId(null);
@@ -298,43 +396,76 @@ export async function deleteProjectFromDB(id: string): Promise<void> {
 }
 
 /**
- * Persists an imported media file using either zero-copy FileSystemFileHandle (when available)
- * or IndexedDB Blob storage (streams natively without reading multi-GB files into JS ArrayBuffer).
+ * Two-Tier Zero-Copy Media Persistence:
+ * - Tier 1 (`fs-handle`): Stores FileSystemFileHandle with zero disk duplication (instant multi-GB 4K).
+ * - Tier 2 (`opfs`): Streams dropped/imported files directly into Origin Private File System (OPFS),
+ *   storing only lightweight metadata in IndexedDB.
+ * - Fallback (`blob`): Transparently falls back to IndexedDB Blob when OPFS is unavailable.
  */
 export async function saveMediaFileToDB(
   assetId: string,
   projectId: string,
   file: File,
   handle?: FSFileHandleLike
-): Promise<'fs-handle' | 'blob'> {
-  const record: StoredMediaRecord = handle
-    ? {
-        assetId,
-        projectId,
-        name: file.name,
-        mimeType: file.type,
-        size: file.size,
-        kind: 'fs-handle',
-        handle,
-        savedAt: Date.now(),
-      }
-    : {
-        assetId,
-        projectId,
-        name: file.name,
-        mimeType: file.type,
-        size: file.size,
-        kind: 'blob',
-        blob: file,
-        savedAt: Date.now(),
-      };
+): Promise<'fs-handle' | 'opfs' | 'blob'> {
+  if (handle) {
+    const record: StoredMediaRecord = {
+      assetId,
+      projectId,
+      name: file.name,
+      mimeType: file.type,
+      size: file.size,
+      kind: 'fs-handle',
+      handle,
+      savedAt: Date.now(),
+    };
+    await txPromise(STORE_MEDIA, 'readwrite', (s) => s.put(record));
+    return 'fs-handle';
+  }
+
+  // Tier 2: Attempt streaming write into Origin Private File System (OPFS)
+  const opfsFileName = await writeFileToOPFS(assetId, file);
+  if (opfsFileName) {
+    const record: StoredMediaRecord = {
+      assetId,
+      projectId,
+      name: file.name,
+      mimeType: file.type,
+      size: file.size,
+      kind: 'opfs',
+      opfsFileName,
+      savedAt: Date.now(),
+    };
+    await txPromise(STORE_MEDIA, 'readwrite', (s) => s.put(record));
+    return 'opfs';
+  }
+
+  // Fallback: IndexedDB native Blob storage (never reads multi-GB files into ArrayBuffer)
+  const record: StoredMediaRecord = {
+    assetId,
+    projectId,
+    name: file.name,
+    mimeType: file.type,
+    size: file.size,
+    kind: 'blob',
+    blob: file,
+    savedAt: Date.now(),
+  };
 
   await txPromise(STORE_MEDIA, 'readwrite', (s) => s.put(record));
-  return record.kind;
+  return 'blob';
 }
 
 export async function deleteMediaFromDB(assetId: string): Promise<void> {
   try {
+    const existing = await txPromise<StoredMediaRecord | undefined>(
+      STORE_MEDIA,
+      'readonly',
+      (s) => s.get(assetId)
+    );
+    if (existing?.kind === 'opfs' && existing.opfsFileName) {
+      await deleteFileFromOPFS(existing.opfsFileName);
+    }
     await txPromise(STORE_MEDIA, 'readwrite', (s) => s.delete(assetId));
     await txPromise(STORE_WAVEFORMS, 'readwrite', (s) => s.delete(assetId));
   } catch {}
@@ -405,6 +536,23 @@ export async function rehydrateProjectMedia(assets: MediaAsset[]): Promise<{
             offline: true,
             needsPermission: true,
           };
+        }
+
+        if (rec.kind === 'opfs' && rec.opfsFileName) {
+          const opfsFile = await readFileFromOPFS(rec.opfsFileName);
+          if (opfsFile) {
+            const url = URL.createObjectURL(opfsFile);
+            createdUrls.push(url);
+            return {
+              ...asset,
+              src: url,
+              thumbnail: asset.type === 'image' ? url : asset.thumbnail,
+              waveform: cachedWf,
+              storageKind: 'opfs' as const,
+              offline: false,
+              needsPermission: false,
+            };
+          }
         }
 
         if (rec.blob) {
@@ -512,6 +660,7 @@ export async function getStorageUsageEstimate(projectBytes = 0): Promise<{
 
 export async function clearAllIndexedDBStorage(): Promise<void> {
   setLastActiveProjectId(null);
+  await clearOPFS();
   try {
     const db = await openDB();
     await new Promise<void>((resolve, reject) => {

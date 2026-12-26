@@ -40,6 +40,9 @@ export default defineConfig(() => {
             if (id.includes('node_modules/lucide-react')) {
               return 'vendor-icons';
             }
+            if (id.includes('node_modules/mp4-muxer') || id.includes('node_modules/webm-muxer')) {
+              return 'vendor-muxer';
+            }
             if (
               id.includes('/src/utils/renderEngine') ||
               id.includes('/src/utils/audioEngine') ||

@@ -367,7 +367,7 @@ export interface MediaAsset {
   format: string;
   audioChannels: string;
   proxyReady?: boolean;
-  storageKind?: 'blob' | 'fs-handle' | 'builtin';
+  storageKind?: 'blob' | 'opfs' | 'fs-handle' | 'builtin';
   fileSizeBytes?: number;
   needsPermission?: boolean;
   waveform?: number[];
@@ -488,7 +488,7 @@ export interface ExportConfig {
   colorTag: 'Rec.709' | 'sRGB' | 'HDR10 Sim';
   burnInCaptions: boolean;
   rangeMode: 'full' | 'in-out';
-  engine: 'browser-mediarecorder' | 'ffmpeg-wasm-hook';
+  engine: 'webcodecs-mp4' | 'browser-mediarecorder' | 'ffmpeg-wasm-hook';
 }
 
 export interface ProjectSnapshot {

@@ -15,6 +15,7 @@ export interface ExportProgressInfo {
   totalFrames: number;
   elapsedSec?: number;
   totalDurationSec?: number;
+  etaSec?: number;
   stage: string;
 }
 

@@ -655,15 +655,18 @@ export function createDemoProjectState(): EditorState {
     exportConfig: {
       resolution: '1080p',
       fps: 24,
-      format: 'WEBM',
-      codec: 'VP9',
+      format: 'MP4',
+      codec: 'H.264',
       bitrateMbps: 18,
       bitrateMode: 'VBR',
       audioSampleRate: 48000,
       colorTag: 'Rec.709',
       burnInCaptions: true,
       rangeMode: 'full',
-      engine: 'browser-mediarecorder',
+      engine:
+        typeof VideoEncoder !== 'undefined' && typeof VideoFrame !== 'undefined'
+          ? 'webcodecs-mp4'
+          : 'browser-mediarecorder',
     },
     renderQueue: [],
     shortcutsModalOpen: false,
@@ -810,15 +813,18 @@ export function createEmptyProjectState(options?: {
     exportConfig: {
       resolution: '1080p',
       fps: (fps === 25 || fps === 30 || fps === 50 || fps === 60 ? fps : 24) as 24 | 25 | 30 | 50 | 60,
-      format: 'WEBM',
-      codec: 'VP9',
+      format: 'MP4',
+      codec: 'H.264',
       bitrateMbps: 18,
       bitrateMode: 'VBR',
       audioSampleRate: 48000,
       colorTag: 'Rec.709',
       burnInCaptions: true,
       rangeMode: 'full',
-      engine: 'browser-mediarecorder',
+      engine:
+        typeof VideoEncoder !== 'undefined' && typeof VideoFrame !== 'undefined'
+          ? 'webcodecs-mp4'
+          : 'browser-mediarecorder',
     },
     renderQueue: [],
     shortcutsModalOpen: false,

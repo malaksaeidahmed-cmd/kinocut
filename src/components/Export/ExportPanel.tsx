@@ -1,7 +1,8 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Captions,
   CheckCircle2,
+  Cpu,
   Download,
   FileCode2,
   Film,
@@ -23,6 +24,12 @@ import {
   selectSupportedExportFormat,
   type ExportProgressInfo,
 } from '../../utils/exportEngine';
+import {
+  formatEtaSeconds,
+  isWebCodecsSupported,
+  resolveEffectiveExportEngine,
+  runWebCodecsExport,
+} from '../../utils/webCodecsExporter';
 import type { ExportConfig, RenderJob } from '../../types/editor';
 
 interface ExportPanelProps {
@@ -34,7 +41,7 @@ const DELIVERY_PRESETS: Array<{ label: string; patch: Partial<ExportConfig>; asp
   {
     label: 'YouTube 4K',
     aspect: '16:9',
-    patch: { resolution: '4K', fps: 30, format: 'MP4', codec: 'H.265/HEVC', bitrateMbps: 42, bitrateMode: 'VBR', colorTag: 'Rec.709' },
+    patch: { resolution: '4K', fps: 30, format: 'MP4', codec: 'H.264', bitrateMbps: 42, bitrateMode: 'VBR', colorTag: 'Rec.709' },
   },
   {
     label: 'Reels / TikTok 1080p',
@@ -63,10 +70,30 @@ export const ExportPanel: React.FC<ExportPanelProps> = ({ isModal = false, onClo
     filename: string;
     sizeMB: string;
     mimeType: string;
+    engineLabel: string;
   } | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const abortRef = useRef<AbortController | null>(null);
   const previewCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const userManuallyPickedMediaRecorderRef = useRef(false);
+
+  const webCodecsAvailable = useMemo(() => isWebCodecsSupported(), []);
+  const effectiveEngine = useMemo(
+    () => resolveEffectiveExportEngine(cfg, webCodecsAvailable),
+    [cfg.engine, cfg.format, webCodecsAvailable]
+  );
+
+  // Auto-upgrade saved projects on MP4/MOV to WebCodecs Hardware MP4 unless user explicitly picked MediaRecorder
+  useEffect(() => {
+    if (
+      webCodecsAvailable &&
+      !userManuallyPickedMediaRecorderRef.current &&
+      (cfg.format === 'MP4' || cfg.format === 'MOV') &&
+      cfg.engine === 'browser-mediarecorder'
+    ) {
+      dispatch({ type: 'UPDATE_EXPORT_CONFIG', patch: { engine: 'webcodecs-mp4' } });
+    }
+  }, [cfg.format, cfg.engine, webCodecsAvailable, dispatch]);
 
   const exportRange = useMemo(
     () => computeExportRange(state),
@@ -79,6 +106,53 @@ export const ExportPanel: React.FC<ExportPanelProps> = ({ isModal = false, onClo
     () => selectSupportedExportFormat(cfg.format, true),
     [cfg.format]
   );
+
+  // Hide MediaRecorder .webm fallback notice whenever WebCodecs Hardware MP4 or FFmpeg.wasm is active
+  const showMediaRecorderFallbackNote =
+    effectiveEngine === 'browser-mediarecorder' &&
+    cfg.format !== 'Audio Only' &&
+    Boolean(formatSupport.fallbackNoteEn || formatSupport.fallbackNoteAr);
+
+  const executeExportPipeline = async (
+    targetState: typeof state,
+    onProg: (info: ExportProgressInfo) => void,
+    signal: AbortSignal
+  ) => {
+    const targetEngine = resolveEffectiveExportEngine(targetState.exportConfig, webCodecsAvailable);
+    if (targetEngine === 'webcodecs-mp4' && targetState.exportConfig.format !== 'Audio Only') {
+      try {
+        const res = await runWebCodecsExport(targetState, onProg, signal, {
+          previewCanvas: () => previewCanvasRef.current,
+        });
+        return {
+          ...res,
+          engineLabel: 'WebCodecs Hardware MP4',
+        };
+      } catch (err) {
+        if ((err as Error).name === 'AbortError') throw err;
+        // Graceful fallback to fixed Canvas + MediaRecorder pipeline
+        onProg({
+          progress: 2,
+          frame: 0,
+          totalFrames: Math.max(1, Math.round(exportDuration * targetState.exportConfig.fps)),
+          stage: isAr
+            ? 'الانتقال تلقائياً إلى MediaRecorder...'
+            : 'WebCodecs unavailable for this profile — falling back to MediaRecorder...',
+        });
+      }
+    }
+
+    const res = await runClientExport(targetState, onProg, signal, {
+      previewCanvas: () => previewCanvasRef.current,
+    });
+    return {
+      ...res,
+      engineLabel:
+        targetState.exportConfig.format === 'Audio Only'
+          ? 'PCM WAV Audio Bus'
+          : 'Canvas MediaRecorder',
+    };
+  };
 
   const handleStartRender = async () => {
     setErrorMsg(null);
@@ -95,15 +169,21 @@ export const ExportPanel: React.FC<ExportPanelProps> = ({ isModal = false, onClo
       totalFrames: Math.max(1, Math.round(exportDuration * cfg.fps)),
       elapsedSec: 0,
       totalDurationSec: exportDuration,
-      stage: isAr ? 'جاري تجهيز مقاطع الفيديو...' : 'Preparing & pre-rolling video sources...',
+      stage:
+        effectiveEngine === 'webcodecs-mp4'
+          ? isAr
+            ? 'تهيئة مسرّع العتاد WebCodecs MP4...'
+            : 'Initializing Hardware WebCodecs (MP4)...'
+          : isAr
+            ? 'جاري تجهيز مقاطع الفيديو...'
+            : 'Preparing & pre-rolling video sources...',
     });
 
     try {
-      const result = await runClientExport(
+      const result = await executeExportPipeline(
         state,
         (info) => setProgressInfo(info),
-        controller.signal,
-        { previewCanvas: () => previewCanvasRef.current }
+        controller.signal
       );
       if (!result.blob || result.blob.size === 0) {
         throw new Error('Export produced an empty video blob (0 bytes).');
@@ -115,6 +195,7 @@ export const ExportPanel: React.FC<ExportPanelProps> = ({ isModal = false, onClo
         filename: result.filename,
         sizeMB,
         mimeType: result.mimeType,
+        engineLabel: result.engineLabel,
       });
     } catch (err) {
       if ((err as Error).name !== 'AbortError') {
@@ -145,7 +226,7 @@ export const ExportPanel: React.FC<ExportPanelProps> = ({ isModal = false, onClo
       dispatch({ type: 'UPDATE_RENDER_JOB', jobId: job.id, patch: { status: 'rendering', progress: 5 } });
       try {
         const jobController = new AbortController();
-        const res = await runClientExport(
+        const res = await executeExportPipeline(
           { ...state, aspectRatio: job.aspectRatio, exportConfig: job.config },
           (info) =>
             dispatch({
@@ -153,8 +234,7 @@ export const ExportPanel: React.FC<ExportPanelProps> = ({ isModal = false, onClo
               jobId: job.id,
               patch: { progress: info.progress },
             }),
-          jobController.signal,
-          { previewCanvas: () => previewCanvasRef.current }
+          jobController.signal
         );
         const url = URL.createObjectURL(res.blob);
         dispatch({
@@ -258,7 +338,12 @@ export const ExportPanel: React.FC<ExportPanelProps> = ({ isModal = false, onClo
               key={p.label}
               type="button"
               onClick={() => {
-                dispatch({ type: 'UPDATE_EXPORT_CONFIG', patch: p.patch });
+                const autoEngine =
+                  webCodecsAvailable && (p.patch.format === 'MP4' || p.patch.format === 'MOV')
+                    ? ('webcodecs-mp4' as const)
+                    : cfg.engine;
+                if (autoEngine === 'webcodecs-mp4') userManuallyPickedMediaRecorderRef.current = false;
+                dispatch({ type: 'UPDATE_EXPORT_CONFIG', patch: { ...p.patch, engine: autoEngine } });
                 if (p.aspect) dispatch({ type: 'SET_ASPECT_RATIO', aspectRatio: p.aspect });
               }}
               className="py-1.5 px-2.5 rounded bg-[#181820] hover:bg-[#232330] border border-[#262632] hover:border-[#B4FF39]/60 text-[11px] font-medium text-[#D4D4DC] cursor-pointer transition-colors"
@@ -319,7 +404,15 @@ export const ExportPanel: React.FC<ExportPanelProps> = ({ isModal = false, onClo
                 <button
                   key={fmt}
                   type="button"
-                  onClick={() => dispatch({ type: 'UPDATE_EXPORT_CONFIG', patch: { format: fmt } })}
+                  onClick={() => {
+                    const patch: Partial<ExportConfig> = { format: fmt };
+                    if ((fmt === 'MP4' || fmt === 'MOV') && webCodecsAvailable && cfg.engine !== 'ffmpeg-wasm-hook') {
+                      userManuallyPickedMediaRecorderRef.current = false;
+                      patch.engine = 'webcodecs-mp4';
+                      if (cfg.codec === 'VP9') patch.codec = 'H.264';
+                    }
+                    dispatch({ type: 'UPDATE_EXPORT_CONFIG', patch });
+                  }}
                   className={`py-1.5 px-1 rounded text-[10.5px] font-medium whitespace-nowrap cursor-pointer transition-colors ${
                     cfg.format === fmt
                       ? 'bg-[#B4FF39] text-[#0B0B0D] font-semibold'
@@ -477,16 +570,25 @@ export const ExportPanel: React.FC<ExportPanelProps> = ({ isModal = false, onClo
               </select>
               <select
                 value={cfg.engine}
-                onChange={(e) =>
+                data-testid="export-engine-select"
+                onChange={(e) => {
+                  const nextEngine = e.target.value as ExportConfig['engine'];
+                  userManuallyPickedMediaRecorderRef.current =
+                    nextEngine === 'browser-mediarecorder';
                   dispatch({
                     type: 'UPDATE_EXPORT_CONFIG',
-                    patch: { engine: e.target.value as ExportConfig['engine'] },
-                  })
-                }
+                    patch: { engine: nextEngine },
+                  });
+                }}
                 aria-label="Render engine pipeline"
                 className="flex-1 bg-[#1A1A22] border border-[#2A2A34] rounded px-2 py-1.5 text-[11.5px] text-[#F4F4F6]"
               >
-                <option value="browser-mediarecorder">Canvas MediaRecorder</option>
+                <option value="webcodecs-mp4" disabled={!webCodecsAvailable}>
+                  {webCodecsAvailable
+                    ? 'WebCodecs (Hardware MP4)'
+                    : 'WebCodecs (Unavailable)'}
+                </option>
+                <option value="browser-mediarecorder">MediaRecorder (.webm Fallback)</option>
                 <option value="ffmpeg-wasm-hook">FFmpeg.wasm Hook</option>
               </select>
             </div>
@@ -503,7 +605,14 @@ export const ExportPanel: React.FC<ExportPanelProps> = ({ isModal = false, onClo
             <span>·</span>
             <span>{cfg.resolution} @ {cfg.fps}fps</span>
             <span>·</span>
-            <span>{cfg.colorTag}</span>
+            <span className="inline-flex items-center gap-1 text-[#D4D4DC]">
+              {effectiveEngine === 'webcodecs-mp4' && <Cpu className="w-3 h-3 text-[#B4FF39]" />}
+              {effectiveEngine === 'webcodecs-mp4'
+                ? 'WebCodecs MP4'
+                : effectiveEngine === 'ffmpeg-wasm-hook'
+                  ? 'FFmpeg.wasm'
+                  : 'MediaRecorder'}
+            </span>
             <span>·</span>
             <span>{cfg.audioSampleRate / 1000}kHz</span>
           </div>
@@ -515,8 +624,8 @@ export const ExportPanel: React.FC<ExportPanelProps> = ({ isModal = false, onClo
           </div>
         </div>
 
-        {/* Browser Format Fallback Notice (shown cleanly when MP4/MOV/GIF falls back to .webm or .mp4) */}
-        {(formatSupport.fallbackNoteEn || formatSupport.fallbackNoteAr) && (
+        {/* Browser Format Fallback Notice (ONLY shown when MediaRecorder fallback is active, hidden for WebCodecs/FFmpeg) */}
+        {showMediaRecorderFallbackNote && (
           <div
             data-testid="export-format-note"
             className="flex items-start gap-2 px-3 py-2 rounded-md bg-[#1A1812] border border-amber-400/30 text-[11px] text-[#E4DFD3]"
@@ -526,7 +635,7 @@ export const ExportPanel: React.FC<ExportPanelProps> = ({ isModal = false, onClo
           </div>
         )}
 
-        {/* Progress Bar + Real-Time Export Frame Preview Canvas */}
+        {/* Progress Bar + Real-Time Export Frame Preview Canvas + ETA */}
         {progressInfo && (
           <div className="p-3 rounded-md bg-[#16161E] border border-[#2A2A34] flex items-center gap-3.5">
             {cfg.format !== 'Audio Only' && (
@@ -560,12 +669,13 @@ export const ExportPanel: React.FC<ExportPanelProps> = ({ isModal = false, onClo
                 <span>
                   Frame {progressInfo.frame} / {progressInfo.totalFrames}
                 </span>
-                {progressInfo.totalDurationSec !== undefined && (
-                  <span>
-                    {(progressInfo.elapsedSec ?? 0).toFixed(1)}s /{' '}
-                    {progressInfo.totalDurationSec.toFixed(1)}s
-                  </span>
-                )}
+                <span>
+                  {progressInfo.etaSec !== undefined && progressInfo.progress < 100
+                    ? `ETA ${formatEtaSeconds(progressInfo.etaSec)}`
+                    : progressInfo.totalDurationSec !== undefined
+                      ? `${(progressInfo.elapsedSec ?? 0).toFixed(1)}s / ${progressInfo.totalDurationSec.toFixed(1)}s`
+                      : ''}
+                </span>
               </div>
             </div>
           </div>
@@ -586,7 +696,7 @@ export const ExportPanel: React.FC<ExportPanelProps> = ({ isModal = false, onClo
                   {downloadResult.filename}
                 </div>
                 <div className="text-[10.5px] font-mono text-[#A6D65B]">
-                  Rendered client-side · {downloadResult.sizeMB} MB · {downloadResult.mimeType}
+                  {downloadResult.engineLabel} · {downloadResult.sizeMB} MB · {downloadResult.mimeType}
                 </div>
               </div>
             </div>

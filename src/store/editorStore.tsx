@@ -429,10 +429,13 @@ function editorReducer(state: EditorState, action: EditorAction): EditorState {
       return {
         ...state,
         proxyMode: !state.proxyMode,
-        playbackQuality: !state.proxyMode ? 'half' : 'full',
         toastMessage: !state.proxyMode
-          ? 'Proxy workflow enabled (1/2 res playback · full res export)'
-          : 'Original full-resolution media active',
+          ? state.language === 'ar'
+            ? 'تمرير سلس نشط (دقة مخفّضة أثناء التشغيل · دقة كاملة عند الإيقاف والتصدير)'
+            : 'Smooth Scrub auto-proxy enabled (1/2 res playback · 1:1 paused & export)'
+          : state.language === 'ar'
+            ? 'وضع الجودة الكاملة نشط (1:1)'
+            : 'Full Quality 1:1 preview active',
       };
 
     case 'TOGGLE_SAFE_MARGINS':
@@ -2787,7 +2790,7 @@ export const EditorProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         const url = URL.createObjectURL(file);
         createdUrlsRef.current.push(url);
 
-        let storageKind: 'blob' | 'fs-handle' = 'blob';
+        let storageKind: 'blob' | 'fs-handle' | 'opfs' = 'blob';
         try {
           storageKind = await saveMediaFileToDB(assetId, currentProjectId, file, handle);
         } catch {}
@@ -2934,8 +2937,9 @@ export const EditorProvider: React.FC<{ children: React.ReactNode }> = ({ childr
           dispatch({ type: 'ADD_ASSET', asset });
         }
       }
+      void refreshStorageStats();
     },
-    []
+    [refreshStorageStats]
   );
 
   // Zero-copy File System Access API picker (Chrome/Edge) with seamless fallback

@@ -89,10 +89,11 @@ const StudioShell: React.FC = () => {
           <div className="flex items-center gap-2 shrink-0">
             <button
               type="button"
+              data-testid="reconnect-local-media-btn"
               onClick={() => void reauthorizeOfflineHandles()}
               className="px-2.5 py-0.5 rounded bg-amber-400 text-[#0B0B0D] font-semibold text-[11px] cursor-pointer"
             >
-              {isAr ? 'تأكيد إذن الملفات' : 'Re-authorize File Access'}
+              {isAr ? 'إعادة ربط الملفات المحلية' : 'Reconnect Local Media'}
             </button>
             <button
               type="button"
