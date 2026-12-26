@@ -1,9 +1,13 @@
 import React, { useRef, useState } from 'react';
 import {
+  Check,
+  ChevronDown,
   Command,
   Download,
   FolderOpen,
+  HardDrive,
   Keyboard,
+  Loader2,
   Redo2,
   RotateCcw,
   Save,
@@ -13,6 +17,7 @@ import {
 } from 'lucide-react';
 import { useEditor } from '../store/editorStore';
 import { t } from '../utils/i18n';
+import { formatBytes } from '../utils/projectDB';
 import { PWAInstallButton } from './PWAInstallButton';
 import type { AspectRatioKey, WorkspaceLayoutPreset, WorkspaceTab } from '../types/editor';
 
@@ -27,7 +32,13 @@ const LAYOUT_PRESETS: Array<{ id: WorkspaceLayoutPreset; en: string; ar: string 
 ];
 
 export const TopBar: React.FC = () => {
-  const { state, dispatch } = useEditor();
+  const {
+    state,
+    dispatch,
+    storageStats,
+    importProjectJsonFile,
+    clearAllWorkspaceData,
+  } = useEditor();
   const loadJsonRef = useRef<HTMLInputElement>(null);
   const [confirmResetOpen, setConfirmResetOpen] = useState(false);
   const isAr = state.language === 'ar';
@@ -66,30 +77,56 @@ export const TopBar: React.FC = () => {
   };
 
   const handleLoadProjectJson = async (file: File) => {
-    try {
-      const text = await file.text();
-      const parsed = JSON.parse(text);
-      if (parsed && Array.isArray(parsed.clips) && Array.isArray(parsed.tracks)) {
-        dispatch({ type: 'IMPORT_PROJECT_JSON', data: parsed });
-      } else {
-        dispatch({ type: 'SHOW_TOAST', message: 'Invalid KinoCut project JSON file' });
-      }
-    } catch {
-      dispatch({ type: 'SHOW_TOAST', message: 'Failed to read project JSON' });
-    }
+    await importProjectJsonFile(file);
   };
 
   return (
     <>
-      <header className="h-12 shrink-0 bg-[#121216] border-b border-[#232329] px-3.5 flex items-center justify-between gap-3 select-none">
-        {/* Zone 1: Brand + Undo/Redo + Aspect Ratio */}
-        <div className="flex items-center gap-2.5 min-w-0 shrink-0">
+      <header className="h-12 shrink-0 bg-[#121216] border-b border-[#232329] px-3 flex items-center justify-between gap-2.5 select-none">
+        {/* Zone 1: Brand + Project Switcher + Save Status + Undo/Redo + Aspect Ratio */}
+        <div className="flex items-center gap-2 min-w-0 shrink-0">
           <div className="flex items-center gap-2 shrink-0">
             <span className="w-2.5 h-2.5 rounded-xs bg-[#B4FF39] shrink-0" aria-hidden="true" />
-            <span className="text-[14px] font-bold tracking-tight text-[#F4F4F6] whitespace-nowrap">
-              KinoCut Studio
+            <span className="text-[13.5px] font-bold tracking-tight text-[#F4F4F6] whitespace-nowrap">
+              KinoCut
             </span>
           </div>
+
+          {/* Multi-Project Switcher Trigger */}
+          <button
+            type="button"
+            onClick={() => dispatch({ type: 'SET_PROJECTS_MODAL', open: true })}
+            title={isAr ? 'فتح مدير المشاريع' : 'Open Projects Hub (Switch / Create / Manage)'}
+            aria-label="Open projects manager"
+            data-testid="project-switcher-btn"
+            className="inline-flex items-center gap-1 px-2 py-1 rounded bg-[#181820] hover:bg-[#23232E] border border-[#262632] text-[11.5px] font-medium text-[#E4E4EC] max-w-[140px] cursor-pointer transition-colors"
+          >
+            <span className="truncate">{state.projectName}</span>
+            <ChevronDown className="w-3 h-3 text-[#8E8E9B] shrink-0" />
+          </button>
+
+          {/* Crisp Instant Auto-Save Indicator */}
+          <span
+            data-testid="save-status-indicator"
+            title={
+              state.lastSavedAt
+                ? `Last saved to IndexedDB at ${new Date(state.lastSavedAt).toLocaleTimeString()}`
+                : 'IndexedDB Auto-Save ready'
+            }
+            className="hidden lg:inline-flex items-center gap-1 text-[10.5px] text-[#8E8E9B] whitespace-nowrap"
+          >
+            {state.saveStatus === 'saving' ? (
+              <>
+                <Loader2 className="w-3 h-3 animate-spin text-amber-300" />
+                <span className="text-amber-300">{isAr ? 'جاري الحفظ...' : 'Saving...'}</span>
+              </>
+            ) : (
+              <>
+                <Check className="w-3 h-3 text-[#B4FF39]" />
+                <span>{isAr ? 'محفوظ' : 'Saved'}</span>
+              </>
+            )}
+          </span>
 
           <div className="h-4 w-px bg-[#232329] hidden xl:block" />
 
@@ -181,8 +218,23 @@ export const TopBar: React.FC = () => {
           })}
         </nav>
 
-        {/* Zone 3: Utilities + Bilingual AR/EN + Export Primary CTA */}
+        {/* Zone 3: Storage/Cache + Utilities + Bilingual AR/EN + Export Primary CTA */}
         <div className="flex items-center gap-1.5 shrink-0">
+          {/* Lightweight RAM / IndexedDB Storage Cache Indicator */}
+          <span
+            dir="ltr"
+            data-testid="storage-cache-indicator"
+            title={`Active Project: ${formatBytes(storageStats.projectBytes)} · IndexedDB Usage: ${formatBytes(storageStats.usedBytes)} · Active Video Decoders: ${storageStats.activeVideoDecoders}/${storageStats.maxVideoDecoders}`}
+            className="hidden xl:inline-flex items-center gap-1 px-1.5 py-1 text-[10.5px] font-mono tabular-nums text-[#8E8E9B] whitespace-nowrap"
+          >
+            <HardDrive className="w-3 h-3 text-[#6E6E7C]" />
+            <span>{formatBytes(storageStats.projectBytes || storageStats.usedBytes)}</span>
+            <span className="text-[#4B4B58]">·</span>
+            <span>
+              {storageStats.activeVideoDecoders}/{storageStats.maxVideoDecoders}
+            </span>
+          </span>
+
           {/* Command Palette Trigger */}
           <button
             type="button"
@@ -304,8 +356,8 @@ export const TopBar: React.FC = () => {
             </div>
             <p className="text-[12px] text-[#9A9AA6] leading-relaxed">
               {isAr
-                ? 'سيتم مسح الحفظ التلقائي المحلي وإفراغ ذاكرة الملفات وإعادة تحميل مشروع العرض الافتراضي.'
-                : 'This clears local auto-saved sessions, frees cached media memory, and restores the clean demo studio project.'}
+                ? 'سيتم مسح جميع المشاريع المحفوظة والوسائط المخزنة في IndexedDB وإفراغ ذاكرة المتصفح.'
+                : 'This clears all saved IndexedDB projects, cached waveforms, and media blobs, returning to the clean Project Launcher.'}
             </p>
             <div className="flex items-center justify-end gap-2 pt-1">
               <button
@@ -318,7 +370,7 @@ export const TopBar: React.FC = () => {
               <button
                 type="button"
                 onClick={() => {
-                  dispatch({ type: 'CLEAR_WORKSPACE_CACHE' });
+                  void clearAllWorkspaceData();
                   setConfirmResetOpen(false);
                 }}
                 className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded bg-rose-500 hover:bg-rose-400 text-white text-[12px] font-semibold cursor-pointer"

@@ -20,6 +20,12 @@ export const CommandPalette: React.FC = () => {
   const actions = useMemo<PaletteAction[]>(
     () => [
       {
+        id: 'projects-hub',
+        label: isAr ? 'فتح مدير المشاريع (Projects Hub)' : 'Open Projects Hub (Create / Switch / Duplicate)',
+        category: 'Projects',
+        run: () => dispatch({ type: 'SET_PROJECTS_MODAL', open: true }),
+      },
+      {
         id: 'ws-edit',
         label: isAr ? 'مساحة المونتاج (Edit Workspace)' : 'Switch to Edit Workspace',
         category: 'Workspace',

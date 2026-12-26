@@ -1,4 +1,4 @@
-import React, { createContext, useContext, useReducer, useEffect, useCallback, useRef } from 'react';
+import React, { createContext, useContext, useReducer, useEffect, useCallback, useRef, useState } from 'react';
 import type {
   AnimatableProperty,
   AspectRatioKey,
@@ -16,12 +16,15 @@ import type {
   MediaAsset,
   PlaybackQuality,
   ProjectSnapshot,
+  ProjectSummary,
   RenderJob,
   ReviewComment,
+  SaveStatus,
   ScopeViewType,
   SequenceItem,
   ShortcutProfile,
   StillItem,
+  StorageStats,
   TextConfig,
   TimelineClip,
   TimelineMarker,
@@ -31,7 +34,7 @@ import type {
   WorkspaceLayoutPreset,
   WorkspaceTab,
 } from '../types/editor';
-import { createDemoProjectState, SHORTCUT_PRESETS } from '../utils/demoProject';
+import { createDemoProjectState, createEmptyProjectState, SHORTCUT_PRESETS } from '../utils/demoProject';
 import {
   calculateTimelineDuration,
   createDefaultAudio,
@@ -42,9 +45,31 @@ import {
   splitClipAtTime,
 } from '../utils/editorMath';
 import { translateCaptionFallback } from '../utils/audioAnalysis';
-import { clearSavedSession, saveProjectToLocalStorage, type SavedSessionPayload } from '../utils/autoSave';
-import { evictMediaAssetCache } from '../utils/renderEngine';
+import { clearSavedSession, type SavedSessionPayload } from '../utils/autoSave';
+import {
+  clearAllMediaCaches,
+  evictMediaAssetCache,
+  getVideoPoolStats,
+} from '../utils/renderEngine';
 import { audioEngine } from '../utils/audioEngine';
+import {
+  clearAllIndexedDBStorage,
+  deleteMediaFromDB,
+  deleteProjectFromDB,
+  duplicateProjectInDB,
+  getLastActiveProjectId,
+  getStorageUsageEstimate,
+  listProjectsFromDB,
+  loadProjectFromDB,
+  reauthorizeMediaHandles,
+  rehydrateProjectMedia,
+  renameProjectInDB,
+  saveMediaFileToDB,
+  saveProjectToDB,
+  setLastActiveProjectId,
+  type FSFileHandleLike,
+  type StoredProjectRecord,
+} from '../utils/projectDB';
 
 const MAX_HISTORY = 50;
 
@@ -187,7 +212,11 @@ export type EditorAction =
   | { type: 'SET_SHORTCUTS_MODAL'; open: boolean }
   | { type: 'SET_SHORTCUT_PROFILE'; profile: ShortcutProfile }
   | { type: 'REBIND_SHORTCUT'; actionId: string; key: string }
-  | { type: 'SET_LAST_SAVED'; timestamp: number }
+  | { type: 'SET_LAST_SAVED'; timestamp: number; status?: SaveStatus }
+  | { type: 'SET_SAVE_STATUS'; status: SaveStatus }
+  | { type: 'SET_PROJECTS_MODAL'; open: boolean }
+  | { type: 'HYDRATE_PROJECT'; nextState: EditorState; toast?: string }
+  | { type: 'APPLY_REAUTHORIZED_URLS'; urls: Record<string, string> }
   | { type: 'RESTORE_AUTOSAVE'; payload: SavedSessionPayload }
   | { type: 'CLEAR_WORKSPACE_CACHE' }
   | { type: 'UNDO' }
@@ -564,13 +593,9 @@ function editorReducer(state: EditorState, action: EditorAction): EditorState {
     case 'DELETE_ASSET': {
       const target = state.assets.find((a) => a.id === action.assetId);
       if (target) {
-        evictMediaAssetCache(target.src);
-        audioEngine.evictBuffer(target.src);
-        if (target.src.startsWith('blob:')) {
-          try {
-            URL.revokeObjectURL(target.src);
-          } catch {}
-        }
+        evictMediaAssetCache(target.id, target.src);
+        audioEngine.evictBuffer(target.id);
+        void deleteMediaFromDB(target.id);
       }
       return {
         ...state,
@@ -582,14 +607,21 @@ function editorReducer(state: EditorState, action: EditorAction): EditorState {
     case 'RELINK_ASSET': {
       const prev = state.assets.find((a) => a.id === action.assetId);
       if (prev && prev.src !== action.src) {
-        evictMediaAssetCache(prev.src);
-        audioEngine.evictBuffer(prev.src);
+        evictMediaAssetCache(prev.id, prev.src);
+        audioEngine.evictBuffer(prev.id);
       }
       return {
         ...state,
         assets: state.assets.map((a) =>
           a.id === action.assetId
-            ? { ...a, src: action.src, thumbnail: a.type === 'image' ? action.src : a.thumbnail, offline: false, name: action.name || a.name }
+            ? {
+                ...a,
+                src: action.src,
+                thumbnail: a.type === 'image' ? action.src : a.thumbnail,
+                offline: false,
+                needsPermission: false,
+                name: action.name || a.name,
+              }
             : a
         ),
         toastMessage: `Relinked media file successfully`,
@@ -2018,7 +2050,43 @@ function editorReducer(state: EditorState, action: EditorAction): EditorState {
       };
 
     case 'SET_LAST_SAVED':
-      return { ...state, lastSavedAt: action.timestamp };
+      return {
+        ...state,
+        lastSavedAt: action.timestamp,
+        saveStatus: action.status || 'saved',
+      };
+
+    case 'SET_SAVE_STATUS':
+      return { ...state, saveStatus: action.status };
+
+    case 'SET_PROJECTS_MODAL':
+      return { ...state, projectsModalOpen: action.open };
+
+    case 'HYDRATE_PROJECT':
+      return {
+        ...action.nextState,
+        isPlaying: false,
+        projectsModalOpen: false,
+        saveStatus: 'saved',
+        toastMessage: action.toast ?? null,
+      };
+
+    case 'APPLY_REAUTHORIZED_URLS':
+      return {
+        ...state,
+        assets: state.assets.map((a) => {
+          const nextUrl = action.urls[a.id];
+          if (!nextUrl) return a;
+          return {
+            ...a,
+            src: nextUrl,
+            thumbnail: a.type === 'image' ? nextUrl : a.thumbnail,
+            offline: false,
+            needsPermission: false,
+          };
+        }),
+        toastMessage: 'File access re-authorized',
+      };
 
     case 'RESTORE_AUTOSAVE': {
       const p = action.payload;
@@ -2049,21 +2117,20 @@ function editorReducer(state: EditorState, action: EditorAction): EditorState {
 
     case 'CLEAR_WORKSPACE_CACHE': {
       clearSavedSession();
+      void clearAllIndexedDBStorage();
       try {
         window.localStorage.removeItem('kinocut_custom_presets_v1');
       } catch {}
       state.assets.forEach((a) => {
         if (a.src.startsWith('blob:')) {
-          evictMediaAssetCache(a.src);
-          audioEngine.evictBuffer(a.src);
-          try {
-            URL.revokeObjectURL(a.src);
-          } catch {}
+          evictMediaAssetCache(a.id, a.src);
+          audioEngine.evictBuffer(a.id);
         }
       });
+      clearAllMediaCaches();
       return {
-        ...createDemoProjectState(),
-        toastMessage: 'Workspace cache cleared & studio reset cleanly',
+        ...createEmptyProjectState({ language: state.language }),
+        toastMessage: 'Workspace cache cleared — clean studio ready',
       };
     }
 
@@ -2151,16 +2218,160 @@ interface EditorContextValue {
   state: EditorState;
   dispatch: React.Dispatch<EditorAction>;
   selectedClip: TimelineClip | null;
-  importFiles: (files: FileList | File[]) => Promise<void>;
+  isHydrating: boolean;
+  showProjectLauncher: boolean;
+  setShowProjectLauncher: (open: boolean) => void;
+  projects: ProjectSummary[];
+  needsPermissionAssetIds: string[];
+  storageStats: StorageStats;
+  importFiles: (files: FileList | File[], handles?: FSFileHandleLike[]) => Promise<void>;
+  importFilesWithPicker: () => Promise<boolean>;
+  createNewProject: (name?: string, aspectRatio?: AspectRatioKey, fps?: number) => Promise<void>;
+  openProject: (id: string) => Promise<void>;
+  renameProject: (id: string, name: string) => Promise<void>;
+  duplicateProject: (id: string) => Promise<void>;
+  deleteProject: (id: string) => Promise<void>;
+  loadDemoProject: () => Promise<void>;
+  importProjectJsonFile: (file: File) => Promise<void>;
+  reauthorizeOfflineHandles: () => Promise<void>;
+  clearAllWorkspaceData: () => Promise<void>;
 }
 
 const EditorContext = createContext<EditorContextValue | null>(null);
 
+function recordToEditorState(rec: StoredProjectRecord, hydratedAssets: MediaAsset[]): EditorState {
+  const base = createEmptyProjectState({
+    id: rec.id,
+    name: rec.name,
+    aspectRatio: rec.aspectRatio,
+    fps: rec.fps,
+    language: rec.language,
+  });
+  return {
+    ...base,
+    projectId: rec.id,
+    projectName: rec.name,
+    language: rec.language || 'en',
+    aspectRatio: rec.aspectRatio || '16:9',
+    fps: rec.fps || 24,
+    sequences: rec.sequences?.length ? rec.sequences : base.sequences,
+    activeSequenceId: rec.activeSequenceId || rec.sequences?.[0]?.id || base.activeSequenceId,
+    assets: hydratedAssets,
+    tracks: rec.tracks?.length ? rec.tracks : base.tracks,
+    clips: rec.clips || [],
+    markers: rec.markers || [],
+    audioMixer: rec.audioMixer || base.audioMixer,
+    reviewComments: rec.reviewComments || [],
+    stills: rec.stills || [],
+    exportConfig: rec.exportConfig || base.exportConfig,
+    shortcutProfile: rec.shortcutProfile || 'premiere',
+    customShortcuts: rec.customShortcuts || base.customShortcuts,
+    currentTime: Number.isFinite(rec.currentTime) ? rec.currentTime : 0,
+    duration: Math.max(4, rec.duration || calculateTimelineDuration(rec.clips || [])),
+    zoom: rec.zoom || 62,
+    selectedClipId: rec.clips?.[0]?.id || null,
+    lastSavedAt: rec.updatedAt,
+    saveStatus: 'saved',
+  };
+}
+
 export const EditorProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
-  const [state, dispatch] = useReducer(editorReducer, undefined, createDemoProjectState);
+  // ZERO auto-demo load: boot cleanly into empty state until IndexedDB restores last project or launcher opens
+  const [state, dispatch] = useReducer(editorReducer, undefined, () => createEmptyProjectState());
+  const [isHydrating, setIsHydrating] = useState(true);
+  const [showProjectLauncher, setShowProjectLauncher] = useState(false);
+  const [projects, setProjects] = useState<ProjectSummary[]>([]);
+  const [needsPermissionAssetIds, setNeedsPermissionAssetIds] = useState<string[]>([]);
+  const [storageStats, setStorageStats] = useState<StorageStats>({
+    usedBytes: 0,
+    quotaBytes: 0,
+    projectBytes: 0,
+    activeVideoDecoders: 0,
+    maxVideoDecoders: 6,
+  });
+
   const createdUrlsRef = useRef<string[]>([]);
   const stateRef = useRef(state);
   stateRef.current = state;
+  const skipNextAutoSaveRef = useRef(true);
+  const debounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const revokeSessionUrls = useCallback(() => {
+    createdUrlsRef.current.forEach((url) => {
+      try {
+        URL.revokeObjectURL(url);
+      } catch {}
+    });
+    createdUrlsRef.current = [];
+  }, []);
+
+  const refreshStorageStats = useCallback(async (projectBytes = 0) => {
+    const est = await getStorageUsageEstimate(projectBytes);
+    const pool = getVideoPoolStats();
+    setStorageStats({
+      usedBytes: est.usedBytes,
+      quotaBytes: est.quotaBytes,
+      projectBytes: projectBytes || est.projectBytes,
+      activeVideoDecoders: pool.active,
+      maxVideoDecoders: pool.max,
+    });
+  }, []);
+
+  const hydrateRecord = useCallback(
+    async (rec: StoredProjectRecord, toast?: string) => {
+      clearAllMediaCaches();
+      revokeSessionUrls();
+      const { assets: hydratedAssets, needsPermissionIds, createdUrls } =
+        await rehydrateProjectMedia(rec.assets || []);
+      createdUrlsRef.current.push(...createdUrls);
+      setNeedsPermissionAssetIds(needsPermissionIds);
+      skipNextAutoSaveRef.current = true;
+      const nextState = recordToEditorState(rec, hydratedAssets);
+      setLastActiveProjectId(rec.id);
+      dispatch({ type: 'HYDRATE_PROJECT', nextState, toast });
+      setShowProjectLauncher(false);
+      await refreshStorageStats(rec.estimatedBytes || 0);
+    },
+    [revokeSessionUrls, refreshStorageStats]
+  );
+
+  // Initial IndexedDB hydration on mount — NEVER overwrites with demo clips
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      try {
+        const list = await listProjectsFromDB();
+        if (cancelled) return;
+        setProjects(list);
+
+        if (list.length > 0) {
+          const lastId = getLastActiveProjectId();
+          const targetId =
+            (lastId && list.some((p) => p.id === lastId) ? lastId : list[0].id);
+          const rec = await loadProjectFromDB(targetId);
+          if (!cancelled && rec) {
+            await hydrateRecord(rec);
+            setIsHydrating(false);
+            return;
+          }
+        }
+        // Zero saved projects -> show clean Production Project Launcher
+        if (!cancelled) {
+          setShowProjectLauncher(true);
+          await refreshStorageStats(0);
+          setIsHydrating(false);
+        }
+      } catch {
+        if (!cancelled) {
+          setShowProjectLauncher(true);
+          setIsHydrating(false);
+        }
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [hydrateRecord, refreshStorageStats]);
 
   // Auto-clear toast
   useEffect(() => {
@@ -2169,21 +2380,94 @@ export const EditorProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     return () => clearTimeout(t);
   }, [state.toastMessage]);
 
-  // 30-second background Auto-Save to localStorage
+  // Debounced 2-second instant auto-save to IndexedDB on every project edit
   useEffect(() => {
-    const interval = setInterval(() => {
-      const saved = saveProjectToLocalStorage(stateRef.current);
-      if (saved) dispatch({ type: 'SET_LAST_SAVED', timestamp: saved });
-    }, 30000);
-    return () => clearInterval(interval);
+    if (isHydrating || showProjectLauncher) return;
+    if (skipNextAutoSaveRef.current) {
+      skipNextAutoSaveRef.current = false;
+      return;
+    }
+
+    dispatch({ type: 'SET_SAVE_STATUS', status: 'saving' });
+    if (debounceTimerRef.current) clearTimeout(debounceTimerRef.current);
+
+    debounceTimerRef.current = setTimeout(async () => {
+      try {
+        const { savedAt, bytes } = await saveProjectToDB(stateRef.current);
+        dispatch({ type: 'SET_LAST_SAVED', timestamp: savedAt, status: 'saved' });
+        const list = await listProjectsFromDB();
+        setProjects(list);
+        await refreshStorageStats(bytes);
+      } catch {
+        dispatch({ type: 'SET_SAVE_STATUS', status: 'error' });
+      }
+    }, 2000);
+
+    return () => {
+      if (debounceTimerRef.current) clearTimeout(debounceTimerRef.current);
+    };
+  }, [
+    isHydrating,
+    showProjectLauncher,
+    state.projectId,
+    state.projectName,
+    state.language,
+    state.aspectRatio,
+    state.fps,
+    state.sequences,
+    state.activeSequenceId,
+    state.assets,
+    state.tracks,
+    state.clips,
+    state.markers,
+    state.audioMixer,
+    state.reviewComments,
+    state.stills,
+    state.exportConfig,
+    state.shortcutProfile,
+    state.customShortcuts,
+    refreshStorageStats,
+  ]);
+
+  // Flush save cleanly when tab hides / before unload so rapid refresh never loses work
+  useEffect(() => {
+    const flushNow = () => {
+      if (isHydrating || showProjectLauncher) return;
+      if (debounceTimerRef.current) {
+        clearTimeout(debounceTimerRef.current);
+        debounceTimerRef.current = null;
+      }
+      void saveProjectToDB(stateRef.current);
+    };
+    const onVis = () => {
+      if (document.hidden) flushNow();
+    };
+    window.addEventListener('beforeunload', flushNow);
+    document.addEventListener('visibilitychange', onVis);
+    return () => {
+      window.removeEventListener('beforeunload', flushNow);
+      document.removeEventListener('visibilitychange', onVis);
+    };
+  }, [isHydrating, showProjectLauncher]);
+
+  // Periodically refresh lightweight video decoder pool count (every 5s)
+  useEffect(() => {
+    const id = setInterval(() => {
+      const pool = getVideoPoolStats();
+      setStorageStats((prev) =>
+        prev.activeVideoDecoders === pool.active
+          ? prev
+          : { ...prev, activeVideoDecoders: pool.active, maxVideoDecoders: pool.max }
+      );
+    }, 5000);
+    return () => clearInterval(id);
   }, []);
 
   // Revoke any created blob object URLs on unmount to prevent memory leaks
   useEffect(() => {
     return () => {
+      clearAllMediaCaches();
       createdUrlsRef.current.forEach((url) => {
-        evictMediaAssetCache(url);
-        audioEngine.evictBuffer(url);
         try {
           URL.revokeObjectURL(url);
         } catch {}
@@ -2191,13 +2475,199 @@ export const EditorProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     };
   }, []);
 
+  // Multi-Project Manager Actions
+  const createNewProject = useCallback(
+    async (name?: string, aspectRatio: AspectRatioKey = '16:9', fps = 24) => {
+      if (!showProjectLauncher && !isHydrating) {
+        try {
+          await saveProjectToDB(stateRef.current);
+        } catch {}
+      }
+      clearAllMediaCaches();
+      revokeSessionUrls();
+      setNeedsPermissionAssetIds([]);
+      const fresh = createEmptyProjectState({
+        name: name?.trim() || `Project_${projects.length + 1}`,
+        aspectRatio,
+        fps,
+        language: stateRef.current.language,
+      });
+      const { savedAt, bytes } = await saveProjectToDB(fresh);
+      fresh.lastSavedAt = savedAt;
+      fresh.saveStatus = 'saved';
+      skipNextAutoSaveRef.current = true;
+      dispatch({
+        type: 'HYDRATE_PROJECT',
+        nextState: fresh,
+        toast: `Created project "${fresh.projectName}"`,
+      });
+      setShowProjectLauncher(false);
+      setProjects(await listProjectsFromDB());
+      await refreshStorageStats(bytes);
+    },
+    [showProjectLauncher, isHydrating, projects.length, revokeSessionUrls, refreshStorageStats]
+  );
+
+  const openProject = useCallback(
+    async (id: string) => {
+      if (!showProjectLauncher && !isHydrating && stateRef.current.projectId !== id) {
+        try {
+          await saveProjectToDB(stateRef.current);
+        } catch {}
+      }
+      const rec = await loadProjectFromDB(id);
+      if (!rec) return;
+      await hydrateRecord(rec, `Opened "${rec.name}"`);
+      setProjects(await listProjectsFromDB());
+    },
+    [showProjectLauncher, isHydrating, hydrateRecord]
+  );
+
+  const renameProject = useCallback(async (id: string, name: string) => {
+    const clean = name.trim();
+    if (!clean) return;
+    await renameProjectInDB(id, clean);
+    if (stateRef.current.projectId === id) {
+      dispatch({ type: 'SET_PROJECT_NAME', name: clean });
+    }
+    setProjects(await listProjectsFromDB());
+  }, []);
+
+  const duplicateProject = useCallback(async (id: string) => {
+    if (stateRef.current.projectId === id) {
+      await saveProjectToDB(stateRef.current);
+    }
+    const copy = await duplicateProjectInDB(id);
+    if (copy) {
+      setProjects(await listProjectsFromDB());
+      dispatch({ type: 'SHOW_TOAST', message: `Duplicated as "${copy.name}"` });
+    }
+  }, []);
+
+  const deleteProject = useCallback(
+    async (id: string) => {
+      await deleteProjectFromDB(id);
+      const list = await listProjectsFromDB();
+      setProjects(list);
+
+      if (stateRef.current.projectId === id) {
+        if (list.length > 0) {
+          const nextRec = await loadProjectFromDB(list[0].id);
+          if (nextRec) {
+            await hydrateRecord(nextRec, `Deleted project · switched to "${nextRec.name}"`);
+            return;
+          }
+        }
+        clearAllMediaCaches();
+        revokeSessionUrls();
+        setNeedsPermissionAssetIds([]);
+        skipNextAutoSaveRef.current = true;
+        dispatch({
+          type: 'HYDRATE_PROJECT',
+          nextState: createEmptyProjectState({ language: stateRef.current.language }),
+        });
+        setShowProjectLauncher(true);
+        await refreshStorageStats(0);
+      } else {
+        dispatch({ type: 'SHOW_TOAST', message: 'Project deleted' });
+      }
+    },
+    [hydrateRecord, revokeSessionUrls, refreshStorageStats]
+  );
+
+  const loadDemoProject = useCallback(async () => {
+    if (!showProjectLauncher && !isHydrating) {
+      try {
+        await saveProjectToDB(stateRef.current);
+      } catch {}
+    }
+    clearAllMediaCaches();
+    revokeSessionUrls();
+    setNeedsPermissionAssetIds([]);
+    const demo = createDemoProjectState();
+    demo.language = stateRef.current.language;
+    const { savedAt, bytes } = await saveProjectToDB(demo);
+    demo.lastSavedAt = savedAt;
+    demo.saveStatus = 'saved';
+    skipNextAutoSaveRef.current = true;
+    dispatch({
+      type: 'HYDRATE_PROJECT',
+      nextState: demo,
+      toast: 'Loaded Nocturne Demo Showreel (saved to IndexedDB)',
+    });
+    setShowProjectLauncher(false);
+    setProjects(await listProjectsFromDB());
+    await refreshStorageStats(bytes);
+  }, [showProjectLauncher, isHydrating, revokeSessionUrls, refreshStorageStats]);
+
+  const importProjectJsonFile = useCallback(
+    async (file: File) => {
+      try {
+        const text = await file.text();
+        const parsed = JSON.parse(text);
+        if (parsed && Array.isArray(parsed.clips) && Array.isArray(parsed.tracks)) {
+          const fresh = createEmptyProjectState({
+            name: parsed.projectName || file.name.replace(/\.json$/i, ''),
+            aspectRatio: parsed.aspectRatio || '16:9',
+            fps: parsed.fps || 24,
+            language: parsed.language || stateRef.current.language,
+          });
+          const merged: EditorState = {
+            ...fresh,
+            ...parsed,
+            projectId: fresh.projectId,
+            isPlaying: false,
+            duration: calculateTimelineDuration(parsed.clips),
+          };
+          const { savedAt, bytes } = await saveProjectToDB(merged);
+          merged.lastSavedAt = savedAt;
+          merged.saveStatus = 'saved';
+          skipNextAutoSaveRef.current = true;
+          dispatch({
+            type: 'HYDRATE_PROJECT',
+            nextState: merged,
+            toast: `Imported project "${merged.projectName}"`,
+          });
+          setShowProjectLauncher(false);
+          setProjects(await listProjectsFromDB());
+          await refreshStorageStats(bytes);
+        } else {
+          dispatch({ type: 'SHOW_TOAST', message: 'Invalid KinoCut project JSON file' });
+        }
+      } catch {
+        dispatch({ type: 'SHOW_TOAST', message: 'Failed to read project JSON' });
+      }
+    },
+    [refreshStorageStats]
+  );
+
+  const reauthorizeOfflineHandles = useCallback(async () => {
+    if (needsPermissionAssetIds.length === 0) return;
+    const { urls, remainingIds } = await reauthorizeMediaHandles(needsPermissionAssetIds);
+    const created = Object.values(urls);
+    createdUrlsRef.current.push(...created);
+    setNeedsPermissionAssetIds(remainingIds);
+    if (created.length > 0) {
+      dispatch({ type: 'APPLY_REAUTHORIZED_URLS', urls });
+    }
+  }, [needsPermissionAssetIds]);
+
+  const clearAllWorkspaceData = useCallback(async () => {
+    await clearAllIndexedDBStorage();
+    dispatch({ type: 'CLEAR_WORKSPACE_CACHE' });
+    setProjects([]);
+    setNeedsPermissionAssetIds([]);
+    setShowProjectLauncher(true);
+    await refreshStorageStats(0);
+  }, [refreshStorageStats]);
+
   // Global NLE keyboard shortcuts (including Ctrl+K Command Palette & custom rebinds)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (showProjectLauncher) return;
       const ctrl = e.ctrlKey || e.metaKey;
       const key = e.key.toLowerCase();
 
-      // Command Palette shortcut works everywhere
       if (ctrl && key === 'k') {
         e.preventDefault();
         dispatch({ type: 'SET_COMMAND_PALETTE', open: !stateRef.current.commandPaletteOpen });
@@ -2207,6 +2677,10 @@ export const EditorProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       if (key === 'escape') {
         if (stateRef.current.commandPaletteOpen) {
           dispatch({ type: 'SET_COMMAND_PALETTE', open: false });
+          return;
+        }
+        if (stateRef.current.projectsModalOpen) {
+          dispatch({ type: 'SET_PROJECTS_MODAL', open: false });
           return;
         }
         if (stateRef.current.shortcutsModalOpen) {
@@ -2258,11 +2732,17 @@ export const EditorProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       } else if (keyUpper === bindings.markOut || key === 'o') {
         dispatch({ type: 'SET_OUT_POINT', time: state.currentTime });
       } else if (key === 'j') {
-        dispatch({ type: 'SET_SHUTTLE', rate: state.shuttleRate <= -1 ? Math.max(-4, state.shuttleRate * 2) : -1 });
+        dispatch({
+          type: 'SET_SHUTTLE',
+          rate: state.shuttleRate <= -1 ? Math.max(-4, state.shuttleRate * 2) : -1,
+        });
       } else if (key === 'k') {
         dispatch({ type: 'SET_SHUTTLE', rate: 0 });
       } else if (key === 'l') {
-        dispatch({ type: 'SET_SHUTTLE', rate: state.isPlaying && state.shuttleRate >= 1 ? Math.min(4, state.shuttleRate * 2) : 1 });
+        dispatch({
+          type: 'SET_SHUTTLE',
+          rate: state.isPlaying && state.shuttleRate >= 1 ? Math.min(4, state.shuttleRate * 2) : 1,
+        });
       } else if (key === 'delete' || key === 'backspace') {
         e.preventDefault();
         dispatch({ type: 'DELETE_CLIP', ripple: true });
@@ -2282,142 +2762,238 @@ export const EditorProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [state.currentTime, state.isPlaying, state.shuttleRate, state.zoom, state.multiCamMode, state.customShortcuts]);
+  }, [
+    showProjectLauncher,
+    state.currentTime,
+    state.isPlaying,
+    state.shuttleRate,
+    state.zoom,
+    state.multiCamMode,
+    state.customShortcuts,
+  ]);
 
-  const importFiles = useCallback(async (files: FileList | File[]) => {
-    const arr = Array.from(files);
-    for (const file of arr) {
-      const ext = (file.name.split('.').pop() || '').toUpperCase();
-      const url = URL.createObjectURL(file);
-      createdUrlsRef.current.push(url);
+  // Zero-copy streaming file import with IndexedDB Blob / FileSystemFileHandle persistence
+  const importFiles = useCallback(
+    async (files: FileList | File[], handles?: FSFileHandleLike[]) => {
+      const arr = Array.from(files);
+      const currentProjectId = stateRef.current.projectId;
 
-      const isAudio = file.type.startsWith('audio/') || ['MP3', 'WAV', 'AAC', 'FLAC', 'OGG', 'M4A'].includes(ext);
-      const isImage = file.type.startsWith('image/') || ['PNG', 'JPG', 'JPEG', 'SVG', 'WEBP', 'PSD'].includes(ext);
+      for (let i = 0; i < arr.length; i++) {
+        const file = arr[i];
+        const handle = handles?.[i];
+        const assetId = makeId('asset');
+        const ext = (file.name.split('.').pop() || '').toUpperCase();
+        // Zero-copy object URL directly from File (never reads multi-GB videos into ArrayBuffer)
+        const url = URL.createObjectURL(file);
+        createdUrlsRef.current.push(url);
 
-      if (isAudio) {
-        let duration = 8;
-        let waveform: number[] = Array.from({ length: 96 }, (_, i) =>
-          Number((0.18 + Math.abs(Math.sin(i * 0.65)) * 0.72).toFixed(2))
-        );
+        let storageKind: 'blob' | 'fs-handle' = 'blob';
         try {
-          const decoded = await audioEngine.extractWaveformFromFile(file, 110);
-          if (decoded && decoded.duration > 0) duration = decoded.duration;
-          if (decoded && decoded.waveform.length > 0) waveform = decoded.waveform;
+          storageKind = await saveMediaFileToDB(assetId, currentProjectId, file, handle);
         } catch {}
 
-        const asset: MediaAsset = {
-          id: makeId('asset'),
-          name: file.name,
-          type: 'audio',
-          folder: 'audio',
-          colorLabel: '#14B8A6',
-          tags: ['imported', ext.toLowerCase()],
-          src: url,
-          duration: Number(duration.toFixed(2)),
-          width: 0,
-          height: 0,
-          fps: 0,
-          bitrateMbps: Number(((file.size * 8) / (Math.max(1, duration) * 1_000_000)).toFixed(2)),
-          codec: ext,
-          format: ext || 'AUDIO',
-          audioChannels: 'Stereo 48kHz',
-          waveform,
-        };
-        dispatch({ type: 'ADD_ASSET', asset });
-      } else if (isImage) {
-        let width = 1920;
-        let height = 1080;
-        try {
-          const img = new Image();
-          img.src = url;
-          await new Promise<void>((res) => {
-            img.onload = () => {
-              width = img.naturalWidth || 1920;
-              height = img.naturalHeight || 1080;
-              res();
-            };
-            img.onerror = () => res();
-          });
-        } catch {}
-        const asset: MediaAsset = {
-          id: makeId('asset'),
-          name: file.name,
-          type: 'image',
-          folder: 'graphics',
-          colorLabel: '#EC4899',
-          tags: ['image', ext.toLowerCase()],
-          src: url,
-          thumbnail: url,
-          duration: 5,
-          width,
-          height,
-          fps: 24,
-          bitrateMbps: 12,
-          codec: ext === 'PSD' ? 'PSD Layered' : ext,
-          format: ext || 'IMG',
-          audioChannels: 'None',
-        };
-        dispatch({ type: 'ADD_ASSET', asset });
-      } else {
-        let duration = 6;
-        let width = 1920;
-        let height = 1080;
-        let thumbnail: string | undefined;
-        let waveform: number[] | undefined;
-        try {
-          const vid = document.createElement('video');
-          vid.src = url;
-          vid.muted = true;
-          vid.preload = 'metadata';
-          await new Promise<void>((res) => {
-            vid.onloadeddata = () => {
-              duration = Number.isFinite(vid.duration) && vid.duration > 0 ? vid.duration : 6;
-              width = vid.videoWidth || 1920;
-              height = vid.videoHeight || 1080;
-              try {
-                const c = document.createElement('canvas');
-                c.width = 240;
-                c.height = 135;
-                c.getContext('2d')?.drawImage(vid, 0, 0, 240, 135);
-                thumbnail = c.toDataURL('image/jpeg', 0.7);
-              } catch {}
-              res();
-            };
-            vid.onerror = () => res();
-          });
-          // Try extracting audio waveform from video file silently
-          const decoded = await audioEngine.extractWaveformFromFile(file, 80);
-          if (decoded && decoded.waveform.length > 0) waveform = decoded.waveform;
-        } catch {}
-        const asset: MediaAsset = {
-          id: makeId('asset'),
-          name: file.name,
-          type: 'video',
-          folder: 'a-roll',
-          colorLabel: '#38BDF8',
-          tags: ['video', ext.toLowerCase()],
-          src: url,
-          thumbnail,
-          duration: Number(duration.toFixed(2)),
-          width,
-          height,
-          fps: 30,
-          bitrateMbps: Number(Math.max(4, (file.size * 8) / (Math.max(1, duration) * 1_000_000)).toFixed(1)),
-          codec: ['BRAW', 'R3D', 'RAW'].includes(ext) ? `${ext} Cinema RAW` : 'H.264 / AVC',
-          format: ext || 'MP4',
-          audioChannels: 'Stereo 48kHz',
-          proxyReady: true,
-          waveform,
-        };
-        dispatch({ type: 'ADD_ASSET', asset });
+        const isAudio =
+          file.type.startsWith('audio/') ||
+          ['MP3', 'WAV', 'AAC', 'FLAC', 'OGG', 'M4A'].includes(ext);
+        const isImage =
+          file.type.startsWith('image/') ||
+          ['PNG', 'JPG', 'JPEG', 'SVG', 'WEBP', 'PSD'].includes(ext);
+
+        if (isAudio) {
+          let duration = 8;
+          let waveform: number[] = Array.from({ length: 96 }, (_, idx) =>
+            Number((0.18 + Math.abs(Math.sin(idx * 0.65)) * 0.72).toFixed(2))
+          );
+          try {
+            const decoded = await audioEngine.extractWaveformFromFile(file, 110, assetId);
+            if (decoded && decoded.duration > 0) duration = decoded.duration;
+            if (decoded && decoded.waveform.length > 0) waveform = decoded.waveform;
+          } catch {}
+
+          const asset: MediaAsset = {
+            id: assetId,
+            name: file.name,
+            type: 'audio',
+            folder: 'audio',
+            colorLabel: '#14B8A6',
+            tags: ['imported', ext.toLowerCase()],
+            src: url,
+            duration: Number(duration.toFixed(2)),
+            width: 0,
+            height: 0,
+            fps: 0,
+            bitrateMbps: Number(((file.size * 8) / (Math.max(1, duration) * 1_000_000)).toFixed(2)),
+            codec: ext,
+            format: ext || 'AUDIO',
+            audioChannels: 'Stereo 48kHz',
+            storageKind,
+            fileSizeBytes: file.size,
+            waveform,
+          };
+          dispatch({ type: 'ADD_ASSET', asset });
+        } else if (isImage) {
+          let width = 1920;
+          let height = 1080;
+          try {
+            const img = new Image();
+            img.src = url;
+            await new Promise<void>((res) => {
+              img.onload = () => {
+                width = img.naturalWidth || 1920;
+                height = img.naturalHeight || 1080;
+                res();
+              };
+              img.onerror = () => res();
+            });
+          } catch {}
+          const asset: MediaAsset = {
+            id: assetId,
+            name: file.name,
+            type: 'image',
+            folder: 'graphics',
+            colorLabel: '#EC4899',
+            tags: ['image', ext.toLowerCase()],
+            src: url,
+            thumbnail: url,
+            duration: 5,
+            width,
+            height,
+            fps: 24,
+            bitrateMbps: 12,
+            codec: ext === 'PSD' ? 'PSD Layered' : ext,
+            format: ext || 'IMG',
+            audioChannels: 'None',
+            storageKind,
+            fileSizeBytes: file.size,
+          };
+          dispatch({ type: 'ADD_ASSET', asset });
+        } else {
+          let duration = 6;
+          let width = 1920;
+          let height = 1080;
+          let thumbnail: string | undefined;
+          let waveform: number[] | undefined;
+          try {
+            const vid = document.createElement('video');
+            vid.src = url;
+            vid.muted = true;
+            vid.preload = 'metadata';
+            await new Promise<void>((res) => {
+              const timeout = setTimeout(() => res(), 3500);
+              vid.onloadeddata = () => {
+                clearTimeout(timeout);
+                duration = Number.isFinite(vid.duration) && vid.duration > 0 ? vid.duration : 6;
+                width = vid.videoWidth || 1920;
+                height = vid.videoHeight || 1080;
+                try {
+                  const c = document.createElement('canvas');
+                  c.width = 240;
+                  c.height = 135;
+                  c.getContext('2d')?.drawImage(vid, 0, 0, 240, 135);
+                  thumbnail = c.toDataURL('image/jpeg', 0.72);
+                } catch {}
+                // Immediately release probe video element to avoid leaking decoder slot
+                vid.pause();
+                vid.removeAttribute('src');
+                vid.load();
+                res();
+              };
+              vid.onerror = () => {
+                clearTimeout(timeout);
+                res();
+              };
+            });
+            // Safe cached/guarded waveform extraction (never loads >48MB videos into ArrayBuffer)
+            const decoded = await audioEngine.extractWaveformFromFile(file, 80, assetId);
+            if (decoded && decoded.waveform.length > 0) waveform = decoded.waveform;
+          } catch {}
+          const asset: MediaAsset = {
+            id: assetId,
+            name: file.name,
+            type: 'video',
+            folder: 'a-roll',
+            colorLabel: '#38BDF8',
+            tags: ['video', ext.toLowerCase()],
+            src: url,
+            thumbnail,
+            duration: Number(duration.toFixed(2)),
+            width,
+            height,
+            fps: 30,
+            bitrateMbps: Number(
+              Math.max(4, (file.size * 8) / (Math.max(1, duration) * 1_000_000)).toFixed(1)
+            ),
+            codec: ['BRAW', 'R3D', 'RAW'].includes(ext) ? `${ext} Cinema RAW` : 'H.264 / AVC',
+            format: ext || 'MP4',
+            audioChannels: 'Stereo 48kHz',
+            proxyReady: true,
+            storageKind,
+            fileSizeBytes: file.size,
+            waveform,
+          };
+          dispatch({ type: 'ADD_ASSET', asset });
+        }
       }
+    },
+    []
+  );
+
+  // Zero-copy File System Access API picker (Chrome/Edge) with seamless fallback
+  const importFilesWithPicker = useCallback(async (): Promise<boolean> => {
+    const win = window as unknown as {
+      showOpenFilePicker?: (opts?: unknown) => Promise<FSFileHandleLike[]>;
+    };
+    if (typeof win.showOpenFilePicker !== 'function') return false;
+    try {
+      const handles = await win.showOpenFilePicker({
+        multiple: true,
+        types: [
+          {
+            description: 'Cinema Media (Video, Audio, Images)',
+            accept: {
+              'video/*': ['.mp4', '.mov', '.webm', '.mkv', '.avi'],
+              'audio/*': ['.mp3', '.wav', '.aac', '.flac', '.ogg', '.m4a'],
+              'image/*': ['.png', '.jpg', '.jpeg', '.webp', '.svg'],
+            },
+          },
+        ],
+      });
+      const files = await Promise.all(handles.map((h) => h.getFile()));
+      await importFiles(files, handles);
+      return true;
+    } catch (err) {
+      if ((err as Error)?.name === 'AbortError') return true;
+      return false;
     }
-  }, []);
+  }, [importFiles]);
 
   const selectedClip = state.clips.find((c) => c.id === state.selectedClipId) || null;
 
   return (
-    <EditorContext.Provider value={{ state, dispatch, selectedClip, importFiles }}>
+    <EditorContext.Provider
+      value={{
+        state,
+        dispatch,
+        selectedClip,
+        isHydrating,
+        showProjectLauncher,
+        setShowProjectLauncher,
+        projects,
+        needsPermissionAssetIds,
+        storageStats,
+        importFiles,
+        importFilesWithPicker,
+        createNewProject,
+        openProject,
+        renameProject,
+        duplicateProject,
+        deleteProject,
+        loadDemoProject,
+        importProjectJsonFile,
+        reauthorizeOfflineHandles,
+        clearAllWorkspaceData,
+      }}
+    >
       {children}
     </EditorContext.Provider>
   );

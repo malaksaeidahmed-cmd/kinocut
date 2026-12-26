@@ -584,13 +584,14 @@ export function createDemoProjectState(): EditorState {
   };
 
   return {
+    projectId: `proj-demo-${Date.now().toString(36)}`,
     language: 'en',
     projectName: 'Nocturne_Showreel_2026',
     workspace: 'edit',
     layoutPreset: 'editing',
     sequences: [mainSequence, reelsSequence],
     activeSequenceId: mainSequence.id,
-    assets: DEMO_ASSETS,
+    assets: DEMO_ASSETS.map((a) => ({ ...a, storageKind: 'builtin' })),
     tracks,
     clips: mainClips,
     markers,
@@ -621,6 +622,7 @@ export function createDemoProjectState(): EditorState {
     zoom: 62,
     graphDrawerOpen: false,
     commandPaletteOpen: false,
+    projectsModalOpen: false,
     audioMixer: {
       masterDb: 0,
       dialogueDb: 0,
@@ -668,6 +670,162 @@ export function createDemoProjectState(): EditorState {
     shortcutProfile: 'premiere',
     customShortcuts: { ...SHORTCUT_PRESETS.premiere },
     lastSavedAt: null,
+    saveStatus: 'idle',
+    inspectorTab: 'transform',
+    mediaBinTab: 'media',
+    historyPast: [],
+    historyFuture: [],
+    toastMessage: null,
+  };
+}
+
+export function createEmptyProjectState(options?: {
+  id?: string;
+  name?: string;
+  aspectRatio?: EditorState['aspectRatio'];
+  fps?: number;
+  language?: EditorState['language'];
+}): EditorState {
+  const projectId =
+    options?.id || `proj-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+  const aspectRatio = options?.aspectRatio || '16:9';
+  const fps = options?.fps || 24;
+  const projectName = options?.name?.trim() || 'Untitled_Project';
+  const language = options?.language || 'en';
+
+  const tracks: TimelineTrack[] = [
+    {
+      id: 'track-v2',
+      name: 'V2',
+      type: 'video',
+      muted: false,
+      solo: false,
+      locked: false,
+      visible: true,
+      height: 54,
+      volumeDb: 0,
+      pan: 0,
+    },
+    {
+      id: 'track-v1',
+      name: 'V1',
+      type: 'video',
+      muted: false,
+      solo: false,
+      locked: false,
+      visible: true,
+      height: 66,
+      volumeDb: 0,
+      pan: 0,
+    },
+    {
+      id: 'track-a1',
+      name: 'A1',
+      type: 'audio',
+      muted: false,
+      solo: false,
+      locked: false,
+      visible: true,
+      height: 54,
+      volumeDb: 0,
+      pan: 0,
+    },
+    {
+      id: 'track-a2',
+      name: 'A2',
+      type: 'audio',
+      muted: false,
+      solo: false,
+      locked: false,
+      visible: true,
+      height: 48,
+      volumeDb: 0,
+      pan: 0,
+    },
+  ];
+
+  const mainSequence: SequenceItem = {
+    id: 'seq-main',
+    name: `Main ${aspectRatio} Edit`,
+    aspectRatio,
+    fps,
+    tracks,
+    clips: [],
+    markers: [],
+    duration: 12,
+  };
+
+  return {
+    projectId,
+    language,
+    projectName,
+    workspace: 'edit',
+    layoutPreset: 'editing',
+    sequences: [mainSequence],
+    activeSequenceId: mainSequence.id,
+    assets: [],
+    tracks,
+    clips: [],
+    markers: [],
+    selectedClipId: null,
+    copiedAttributes: null,
+    currentTime: 0,
+    duration: 12,
+    inPoint: null,
+    outPoint: null,
+    fps,
+    isPlaying: false,
+    shuttleRate: 1,
+    aspectRatio,
+    playbackQuality: 'full',
+    proxyMode: false,
+    showSafeMargins: false,
+    showGrid: false,
+    showRulers: false,
+    beforeAfterSplit: false,
+    splitScreenPosition: 0.5,
+    compareMode: 'off',
+    compareStillIds: [],
+    scopeView: 'parade',
+    multiCamMode: false,
+    activeMultiCamAngle: 1,
+    activeTool: 'select',
+    snapEnabled: true,
+    zoom: 62,
+    graphDrawerOpen: false,
+    commandPaletteOpen: false,
+    projectsModalOpen: false,
+    audioMixer: {
+      masterDb: 0,
+      dialogueDb: 0,
+      musicDb: 0,
+      sfxDb: 0,
+      masterLimiter: true,
+      lufsTarget: -14,
+    },
+    reviewComments: [],
+    annotationTool: 'brush',
+    stills: [],
+    exportModalOpen: false,
+    exportConfig: {
+      resolution: '1080p',
+      fps: (fps === 25 || fps === 30 || fps === 50 || fps === 60 ? fps : 24) as 24 | 25 | 30 | 50 | 60,
+      format: 'WEBM',
+      codec: 'VP9',
+      bitrateMbps: 18,
+      bitrateMode: 'VBR',
+      audioSampleRate: 48000,
+      colorTag: 'Rec.709',
+      burnInCaptions: true,
+      rangeMode: 'full',
+      engine: 'browser-mediarecorder',
+    },
+    renderQueue: [],
+    shortcutsModalOpen: false,
+    shortcutProfile: 'premiere',
+    customShortcuts: { ...SHORTCUT_PRESETS.premiere },
+    lastSavedAt: null,
+    saveStatus: 'idle',
     inspectorTab: 'transform',
     mediaBinTab: 'media',
     historyPast: [],

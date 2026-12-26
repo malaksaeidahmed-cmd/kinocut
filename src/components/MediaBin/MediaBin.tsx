@@ -145,7 +145,15 @@ const GENERATORS: Array<{
 ];
 
 export const MediaBin: React.FC = () => {
-  const { state, dispatch, selectedClip, importFiles } = useEditor();
+  const {
+    state,
+    dispatch,
+    selectedClip,
+    importFiles,
+    importFilesWithPicker,
+    loadDemoProject,
+    reauthorizeOfflineHandles,
+  } = useEditor();
   const fileInputRef = useRef<HTMLInputElement>(null);
   const srtInputRef = useRef<HTMLInputElement>(null);
   const relinkInputRef = useRef<HTMLInputElement>(null);
@@ -371,7 +379,10 @@ export const MediaBin: React.FC = () => {
               />
               <button
                 type="button"
-                onClick={() => fileInputRef.current?.click()}
+                onClick={async () => {
+                  const handled = await importFilesWithPicker();
+                  if (!handled) fileInputRef.current?.click();
+                }}
                 aria-label="Import media files"
                 className="inline-flex items-center gap-1 px-2 py-1.5 rounded bg-[#1E1E26] hover:bg-[#2A2A34] text-[11.5px] font-medium text-[#F4F4F6] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
               >
@@ -422,7 +433,32 @@ export const MediaBin: React.FC = () => {
                 dragOver ? 'ring-1 ring-[#B4FF39] bg-[#B4FF39]/5 p-1' : ''
               }`}
             >
-              {filteredAssets.length === 0 ? (
+              {state.assets.length === 0 ? (
+                <div className="py-8 px-4 text-center border border-dashed border-[#2A2A34] rounded-md space-y-2.5 bg-[#101014]">
+                  <p className="text-[12px] font-medium text-[#D4D4DC]">
+                    {isAr
+                      ? 'اسحب فيديوهات 4K أو صوتيات أو صور هنا'
+                      : 'Drop 4K videos, audio, or images here'}
+                  </p>
+                  <p className="text-[10.5px] text-[#7C7C8A]">
+                    {isAr
+                      ? 'يتم حفظ الملفات محلياً في IndexedDB وتبقى جاهزة بعد تحديث الصفحة.'
+                      : 'Persisted locally via File System Handles / IndexedDB with zero-copy playback.'}
+                  </p>
+                  <div className="flex items-center justify-center gap-2 pt-1">
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        const handled = await importFilesWithPicker();
+                        if (!handled) fileInputRef.current?.click();
+                      }}
+                      className="px-3 py-1 rounded bg-[#B4FF39] hover:bg-[#C6FF66] text-[#0B0B0D] text-[11.5px] font-semibold cursor-pointer"
+                    >
+                      {isAr ? 'استيراد ملفات' : 'Import Media'}
+                    </button>
+                  </div>
+                </div>
+              ) : filteredAssets.length === 0 ? (
                 <div className="py-7 px-4 text-center border border-dashed border-[#2A2A34] rounded-md space-y-2">
                   <p className="text-[12px] text-[#8E8E9B]">
                     {isAr ? 'لا توجد وسائط مطابقة.' : 'No media matches this Smart Bin.'}
@@ -490,7 +526,16 @@ export const MediaBin: React.FC = () => {
                       </div>
 
                       <div className="flex items-center gap-1 shrink-0">
-                        {asset.offline ? (
+                        {asset.needsPermission ? (
+                          <button
+                            type="button"
+                            onClick={() => void reauthorizeOfflineHandles()}
+                            title="Re-authorize local file access"
+                            className="px-1.5 py-1 rounded bg-amber-400 hover:bg-amber-300 text-[#0B0B0D] text-[10px] font-semibold cursor-pointer"
+                          >
+                            Auth
+                          </button>
+                        ) : asset.offline ? (
                           <button
                             type="button"
                             onClick={() => {
@@ -537,11 +582,11 @@ export const MediaBin: React.FC = () => {
 
               <button
                 type="button"
-                onClick={() => dispatch({ type: 'RESET_DEMO' })}
+                onClick={() => void loadDemoProject()}
                 className="w-full py-1.5 rounded bg-[#181820] hover:bg-[#23232E] border border-[#262632] text-[11px] text-[#9A9AA6] hover:text-[#F4F4F6] inline-flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
               >
                 <RotateCcw className="w-3 h-3 text-[#B4FF39]" />
-                {isAr ? 'تحميل مقاطع العرض التجريبية' : 'Load Demo Showreel Clips'}
+                {isAr ? 'تحميل المشروع التجريبي (اختياري)' : 'Load Demo Project (Optional)'}
               </button>
             </div>
           </>

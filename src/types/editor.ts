@@ -367,6 +367,9 @@ export interface MediaAsset {
   format: string;
   audioChannels: string;
   proxyReady?: boolean;
+  storageKind?: 'blob' | 'fs-handle' | 'builtin';
+  fileSizeBytes?: number;
+  needsPermission?: boolean;
   waveform?: number[];
   audioSynthPreset?:
     | 'cinematic-pulse'
@@ -515,7 +518,30 @@ export interface CopiedClipAttributes {
   speed: number;
 }
 
+export interface ProjectSummary {
+  id: string;
+  name: string;
+  aspectRatio: AspectRatioKey;
+  fps: number;
+  clipCount: number;
+  assetCount: number;
+  estimatedBytes: number;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export type SaveStatus = 'idle' | 'saving' | 'saved' | 'error';
+
+export interface StorageStats {
+  usedBytes: number;
+  quotaBytes: number;
+  projectBytes: number;
+  activeVideoDecoders: number;
+  maxVideoDecoders: number;
+}
+
 export interface EditorState {
+  projectId: string;
   language: 'en' | 'ar';
   projectName: string;
   workspace: WorkspaceTab;
@@ -553,6 +579,7 @@ export interface EditorState {
   zoom: number;
   graphDrawerOpen: boolean;
   commandPaletteOpen: boolean;
+  projectsModalOpen: boolean;
   audioMixer: AudioBusMixer;
   reviewComments: ReviewComment[];
   annotationTool: 'none' | 'brush' | 'arrow' | 'circle';
@@ -564,6 +591,7 @@ export interface EditorState {
   shortcutProfile: ShortcutProfile;
   customShortcuts: Record<string, string>;
   lastSavedAt: number | null;
+  saveStatus: SaveStatus;
   inspectorTab: 'transform' | 'color' | 'effects' | 'speed' | 'audio' | 'text';
   mediaBinTab:
     | 'media'

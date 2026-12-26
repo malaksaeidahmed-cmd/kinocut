@@ -20,7 +20,7 @@ import {
   getAspectDimensions,
   getClipPropertyValue,
 } from '../../utils/editorMath';
-import { renderFrame } from '../../utils/renderEngine';
+import { renderFrame, syncActiveVideoPool } from '../../utils/renderEngine';
 import { audioEngine } from '../../utils/audioEngine';
 import type { AspectRatioKey, PlaybackQuality } from '../../types/editor';
 
@@ -31,7 +31,7 @@ export interface PreviewMonitorHandle {
 
 interface PreviewMonitorProps {
   onCanvasReady?: (canvas: HTMLCanvasElement | null) => void;
-  onFrameRendered?: (canvas: HTMLCanvasElement) => void;
+  onFrameRendered?: (canvas: HTMLCanvasElement, frameMs?: number) => void;
 }
 
 const ASPECT_OPTIONS: AspectRatioKey[] = ['16:9', '9:16', '1:1', '4:5', '2.39:1'];
@@ -150,33 +150,53 @@ export const PreviewMonitor = React.forwardRef<PreviewMonitorHandle, PreviewMoni
       };
     }, [state.isPlaying, state.shuttleRate, dispatch]);
 
-    // Render frame whenever timeline state changes
+    // Render frame ONLY when visual timeline/grading/canvas inputs change (skips idle & UI-only repaints)
     useEffect(() => {
       const canvas = canvasRef.current;
       if (!canvas) return;
-      renderFrame(canvas, state);
-      onFrameRendered?.(canvas);
-    }, [state, dims.width, dims.height, onFrameRendered]);
+      const t0 = performance.now();
+      syncActiveVideoPool(stateRef.current.clips, stateRef.current.currentTime);
+      renderFrame(canvas, stateRef.current);
+      const frameMs = performance.now() - t0;
+      onFrameRendered?.(canvas, frameMs);
+    }, [
+      state.projectId,
+      state.currentTime,
+      state.clips,
+      state.tracks,
+      state.assets,
+      state.aspectRatio,
+      state.playbackQuality,
+      state.proxyMode,
+      state.beforeAfterSplit,
+      state.splitScreenPosition,
+      state.compareMode,
+      state.compareStillIds,
+      state.stills,
+      dims.width,
+      dims.height,
+      onFrameRendered,
+    ]);
 
-    // Re-render once images finish loading on mount
+    // Re-render once newly hydrated images/videos finish decoding on project change
     useEffect(() => {
       const t1 = setTimeout(() => {
         if (canvasRef.current) {
           renderFrame(canvasRef.current, stateRef.current);
-          onFrameRendered?.(canvasRef.current);
+          onFrameRendered?.(canvasRef.current, 0);
         }
       }, 350);
       const t2 = setTimeout(() => {
         if (canvasRef.current) {
           renderFrame(canvasRef.current, stateRef.current);
-          onFrameRendered?.(canvasRef.current);
+          onFrameRendered?.(canvasRef.current, 0);
         }
       }, 1100);
       return () => {
         clearTimeout(t1);
         clearTimeout(t2);
       };
-    }, [onFrameRendered]);
+    }, [state.projectId, state.assets.length, onFrameRendered]);
 
     // On-Canvas Transform Gizmo & Split Screen pointer dragging
     useEffect(() => {

@@ -26,6 +26,9 @@ import {
   computeColorMatchPatch,
   translateCaptionFallback,
 } from './audioAnalysis';
+import { LRUResourcePool, getNearbyVideoAssetIds } from './lruPool';
+import { serializeEditorProject, formatBytes } from './projectDB';
+import { createEmptyProjectState } from './demoProject';
 import type { TimelineClip, Keyframe } from '../types/editor';
 
 function makeTestClip(overrides: Partial<TimelineClip> = {}): TimelineClip {
@@ -240,3 +243,92 @@ test('audioAnalysis detects silence, beats, scene cuts, color match, and transla
 
   assert.equal(translateCaptionFallback('MIDNIGHT RAIN IN TOKYO STREETS', 'ar'), 'مطر منتصف الليل في شوارع طوكيو');
 });
+
+test('LRUResourcePool enforces max capacity, refreshes recency, and prunes inactive keys', () => {
+  const evicted: string[] = [];
+  const pool = new LRUResourcePool<string>(3, (key) => evicted.push(key));
+  pool.set('a', 'video-a');
+  pool.set('b', 'video-b');
+  pool.set('c', 'video-c');
+  // Touch 'a' so 'b' becomes least-recently-used
+  assert.equal(pool.get('a'), 'video-a');
+  pool.set('d', 'video-d');
+  assert.deepEqual(evicted, ['b']);
+  assert.equal(pool.size, 3);
+  assert.deepEqual(pool.keys(), ['c', 'a', 'd']);
+
+  const pruned = pool.pruneOutside(new Set(['d']));
+  assert.equal(pruned, 2);
+  assert.deepEqual(pool.keys(), ['d']);
+  assert.deepEqual(evicted, ['b', 'c', 'a']);
+});
+
+test('getNearbyVideoAssetIds selects only video clips within lookahead window on large timelines', () => {
+  const clips = Array.from({ length: 60 }, (_, i) => ({
+    assetId: `asset-${i}`,
+    type: i % 5 === 0 ? 'audio' : 'video',
+    startTime: i * 4,
+    duration: 4,
+  }));
+  const nearby = getNearbyVideoAssetIds(clips, 40, 4.5);
+  assert.ok(nearby.has('asset-9')); // 36..40
+  assert.ok(!nearby.has('asset-10')); // audio clip (index 10 % 5 === 0)
+  assert.ok(nearby.has('asset-11')); // 44..48 overlaps 44.5
+  assert.ok(!nearby.has('asset-0'));
+  assert.ok(!nearby.has('asset-50'));
+});
+
+test('serializeEditorProject strips ephemeral blob URLs and preserves builtin assets cleanly', () => {
+  const state = createEmptyProjectState({ name: 'Feature_Edit', aspectRatio: '16:9', fps: 24 });
+  state.assets = [
+    {
+      id: 'local-1',
+      name: 'A001_C001.mp4',
+      type: 'video',
+      folder: 'a-roll',
+      colorLabel: '#38BDF8',
+      tags: ['4k'],
+      src: 'blob:http://localhost:3000/abc-123',
+      duration: 120,
+      width: 3840,
+      height: 2160,
+      fps: 24,
+      bitrateMbps: 45,
+      codec: 'H.265',
+      format: 'MP4',
+      audioChannels: 'Stereo',
+      storageKind: 'blob',
+      fileSizeBytes: 500_000_000,
+      needsPermission: true,
+    },
+    {
+      id: 'builtin-1',
+      name: 'Synth Plate',
+      type: 'video',
+      folder: 'b-roll',
+      colorLabel: '#B4FF39',
+      tags: ['synth'],
+      src: 'synth:neon',
+      duration: 10,
+      width: 1920,
+      height: 1080,
+      fps: 24,
+      bitrateMbps: 18,
+      codec: 'ProRes',
+      format: 'MOV',
+      audioChannels: 'None',
+      storageKind: 'builtin',
+    },
+  ];
+  const serialized = serializeEditorProject(state);
+  assert.equal(serialized.name, 'Feature_Edit');
+  assert.equal(serialized.assets[0].src, '');
+  assert.equal(serialized.assets[0].needsPermission, false);
+  assert.equal(serialized.assets[1].src, 'synth:neon');
+  assert.ok(serialized.estimatedBytes >= 500_000_000);
+  assert.equal(formatBytes(0), '0 KB');
+  assert.equal(formatBytes(2048), '2 KB');
+  assert.equal(formatBytes(2.5 * 1024 * 1024), '2.5 MB');
+  assert.equal(formatBytes(1.5 * 1024 * 1024 * 1024), '1.50 GB');
+});
+

@@ -11,6 +11,7 @@ import type { ColorWheelValue, LogTransformId, LutPresetId, ScopeViewType } from
 interface ColorGradingProps {
   monitorCanvas: HTMLCanvasElement | null;
   renderTick: number;
+  lastFrameMs?: number;
 }
 
 const LUT_PRESETS: { id: LutPresetId; label: string; gradient: string }[] = [
@@ -128,9 +129,14 @@ const ColorWheel: React.FC<{
   );
 };
 
-export const ColorGrading: React.FC<ColorGradingProps> = ({ monitorCanvas, renderTick }) => {
+export const ColorGrading: React.FC<ColorGradingProps> = ({
+  monitorCanvas,
+  renderTick,
+  lastFrameMs = 0,
+}) => {
   const { state, dispatch, selectedClip } = useEditor();
   const scopeCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const lastScopeDrawRef = useRef(0);
   const cubeInputRef = useRef<HTMLInputElement | null>(null);
   const [subPanel, setSubPanel] = useState<'wheels' | 'sliders' | 'curves' | 'stills'>('wheels');
   const [showNodes, setShowNodes] = useState(true);
@@ -147,10 +153,27 @@ export const ColorGrading: React.FC<ColorGradingProps> = ({ monitorCanvas, rende
     state.clips.find((c) => c.type !== 'audio') ||
     null;
 
+  // Adaptive scope throttling: skip heavy histogram/vectorscope redraws during rapid scrubbing or >16ms frames
   useEffect(() => {
     if (!monitorCanvas || !scopeCanvasRef.current) return;
-    renderScopeCanvas(monitorCanvas, scopeCanvasRef.current, state.scopeView);
-  }, [monitorCanvas, state.scopeView, renderTick, state.currentTime, activeClip?.color]);
+    const now = performance.now();
+    const minInterval = state.isPlaying || lastFrameMs > 16 ? 140 : 45;
+    const elapsed = now - lastScopeDrawRef.current;
+
+    if (elapsed >= minInterval) {
+      lastScopeDrawRef.current = now;
+      renderScopeCanvas(monitorCanvas, scopeCanvasRef.current, state.scopeView);
+      return;
+    }
+
+    const timer = setTimeout(() => {
+      if (monitorCanvas && scopeCanvasRef.current) {
+        lastScopeDrawRef.current = performance.now();
+        renderScopeCanvas(monitorCanvas, scopeCanvasRef.current, state.scopeView);
+      }
+    }, minInterval - elapsed);
+    return () => clearTimeout(timer);
+  }, [monitorCanvas, state.scopeView, state.isPlaying, lastFrameMs, renderTick, state.currentTime, activeClip?.color]);
 
   const handleCubeUpload = async (file: File) => {
     if (!activeClip) return;

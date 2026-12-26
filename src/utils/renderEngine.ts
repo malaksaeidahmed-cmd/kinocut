@@ -7,23 +7,52 @@ import type {
   TimelineClip,
 } from '../types/editor';
 import { getClipPropertyValue, sampleCurvePoints } from './editorMath';
+import { getNearbyVideoAssetIds, LRUResourcePool } from './lruPool';
 
+const MAX_ACTIVE_VIDEO_DECODERS = 6;
 const imageCache = new Map<string, HTMLImageElement>();
-const videoCache = new Map<string, HTMLVideoElement>();
 const stillImageCache = new Map<string, HTMLImageElement>();
 let offscreenLayerCanvas: HTMLCanvasElement | null = null;
 let offscreenRawCanvas: HTMLCanvasElement | null = null;
 
+function disposeVideoElement(vid: HTMLVideoElement): void {
+  try {
+    vid.pause();
+    vid.removeAttribute('src');
+    vid.load();
+  } catch {}
+}
+
+const videoPool = new LRUResourcePool<HTMLVideoElement>(MAX_ACTIVE_VIDEO_DECODERS, (_key, vid) => {
+  disposeVideoElement(vid);
+});
+
+export function getVideoPoolStats(): { active: number; max: number } {
+  return { active: videoPool.size, max: videoPool.capacity };
+}
+
+/**
+ * Keeps only video elements near the playhead warm in GPU/RAM; evicts distant decoders
+ * so 50+ clip 4K timelines stay responsive and crash-free.
+ */
+export function syncActiveVideoPool(
+  clips: TimelineClip[],
+  currentTime: number,
+  windowSec = 4.5
+): void {
+  if (videoPool.size <= 2) return;
+  const keepIds = getNearbyVideoAssetIds(clips, currentTime, windowSec);
+  videoPool.pruneOutside(keepIds, MAX_ACTIVE_VIDEO_DECODERS);
+}
+
+export function clearAllMediaCaches(): void {
+  videoPool.clear();
+  imageCache.clear();
+  stillImageCache.clear();
+}
+
 export function evictMediaAssetCache(assetId: string, src?: string): void {
-  const vid = videoCache.get(assetId);
-  if (vid) {
-    try {
-      vid.pause();
-      vid.removeAttribute('src');
-      vid.load();
-    } catch {}
-    videoCache.delete(assetId);
-  }
+  videoPool.delete(assetId);
   imageCache.delete(assetId);
   if (src && src.startsWith('blob:')) {
     try {
@@ -58,15 +87,15 @@ export function getMediaElement(asset: MediaAsset): HTMLImageElement | HTMLVideo
       /\.(mp4|webm|mov|mkv|ogg)(\?|$)/i.test(asset.src));
 
   if (isRealVideo) {
-    let video = videoCache.get(asset.id);
+    let video = videoPool.get(asset.id);
     if (!video || video.src !== asset.src) {
       video = document.createElement('video');
       video.src = asset.src;
       video.muted = true;
       video.playsInline = true;
-      video.preload = 'auto';
+      video.preload = 'metadata';
       video.crossOrigin = 'anonymous';
-      videoCache.set(asset.id, video);
+      videoPool.set(asset.id, video);
     }
     return video;
   }
