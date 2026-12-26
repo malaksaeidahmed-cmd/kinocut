@@ -8,6 +8,7 @@ import {
   shouldHardSeekVideo,
 } from './renderEngine';
 import { audioEngine } from './audioEngine';
+import { computeClipAudioSchedule, renderOfflineAudioMix } from './webCodecsExporter';
 
 export interface ExportProgressInfo {
   progress: number;
@@ -265,7 +266,7 @@ export async function runClientExport(
   const fps = state.exportConfig.fps;
   const totalFrames = Math.max(1, Math.round(exportDuration * fps));
 
-  // Audio-only WAV export path (preserves full duration)
+  // Audio-only WAV export path (mixes real timeline audio via OfflineAudioContext)
   if (state.exportConfig.format === 'Audio Only') {
     const sampleRate = state.exportConfig.audioSampleRate || 48000;
     onProgress({
@@ -276,7 +277,9 @@ export async function runClientExport(
       totalDurationSec: exportDuration,
       stage: `Mixing stereo audio bus (${sampleRate / 1000}kHz PCM WAV)...`,
     });
-    const numSamples = Math.floor(sampleRate * Math.min(180, exportDuration));
+    const mixed = await renderOfflineAudioMix(state, startTime, endTime, sampleRate);
+    const actualRate = mixed?.sampleRate || sampleRate;
+    const numSamples = mixed ? mixed.length : Math.floor(sampleRate * Math.min(180, exportDuration));
     const buffer = new ArrayBuffer(44 + numSamples * 4);
     const view = new DataView(buffer);
     const writeStr = (off: number, s: string) => {
@@ -288,19 +291,26 @@ export async function runClientExport(
     view.setUint32(16, 16, true);
     view.setUint16(20, 1, true);
     view.setUint16(22, 2, true);
-    view.setUint32(24, sampleRate, true);
-    view.setUint32(28, sampleRate * 4, true);
+    view.setUint32(24, actualRate, true);
+    view.setUint32(28, actualRate * 4, true);
     view.setUint16(32, 4, true);
     view.setUint16(34, 16, true);
     writeStr(36, 'data');
     view.setUint32(40, numSamples * 4, true);
-    for (let i = 0; i < numSamples; i++) {
-      const t = i / sampleRate;
-      const sample = Math.round(
-        Math.sin(2 * Math.PI * 110 * t) * Math.exp(-(t % 0.5) * 4) * 12000
-      );
-      view.setInt16(44 + i * 4, sample, true);
-      view.setInt16(44 + i * 4 + 2, sample, true);
+    if (mixed) {
+      const left = mixed.getChannelData(0);
+      const right = mixed.numberOfChannels > 1 ? mixed.getChannelData(1) : left;
+      for (let i = 0; i < numSamples; i++) {
+        const l = Math.max(-1, Math.min(1, left[i]));
+        const r = Math.max(-1, Math.min(1, right[i]));
+        view.setInt16(44 + i * 4, Math.round(l * 32767), true);
+        view.setInt16(44 + i * 4 + 2, Math.round(r * 32767), true);
+      }
+    } else {
+      for (let i = 0; i < numSamples; i++) {
+        view.setInt16(44 + i * 4, 0, true);
+        view.setInt16(44 + i * 4 + 2, 0, true);
+      }
     }
     const wavBlob = new Blob([buffer], { type: 'audio/wav' });
     const formatSelection = selectSupportedExportFormat('Audio Only', true);
@@ -314,7 +324,7 @@ export async function runClientExport(
     });
     return {
       blob: wavBlob,
-      filename: `${state.projectName}_mixdown_${sampleRate}Hz.wav`,
+      filename: `${state.projectName}_mixdown_${actualRate}Hz.wav`,
       mimeType: 'audio/wav',
       formatSelection,
     };
@@ -379,6 +389,7 @@ export async function runClientExport(
   const hasAnyAudioSources = videoAssetsInRange.size > 0 || rangeAudioClips.length > 0;
   let exportAudioCtx: AudioContext | null = null;
   let exportAudioDest: MediaStreamAudioDestinationNode | null = null;
+  let keepAliveSource: ConstantSourceNode | null = null;
   const videoGainNodes = new Map<string, GainNode>();
   const scheduledAudioSources: AudioBufferSourceNode[] = [];
 
@@ -393,6 +404,16 @@ export async function runClientExport(
           await exportAudioCtx.resume().catch(() => {});
         }
         exportAudioDest = exportAudioCtx.createMediaStreamDestination();
+        // Keep-alive zero-gain source guarantees Chrome MediaRecorder never drops the audio track during silent intros/gaps
+        if (typeof exportAudioCtx.createConstantSource === 'function') {
+          keepAliveSource = exportAudioCtx.createConstantSource();
+          keepAliveSource.offset.value = 0;
+          const zeroGain = exportAudioCtx.createGain();
+          zeroGain.gain.value = 0;
+          keepAliveSource.connect(zeroGain);
+          zeroGain.connect(exportAudioDest);
+          keepAliveSource.start();
+        }
       } catch {
         exportAudioCtx = null;
         exportAudioDest = null;
@@ -402,6 +423,7 @@ export async function runClientExport(
 
   // Instantiate & pre-roll every video asset in range
   try {
+    const anyAudioSoloInit = state.tracks.some((t) => t.type === 'audio' && t.solo);
     for (const [assetId, asset] of videoAssetsInRange.entries()) {
       if (signal.aborted) {
         throw new DOMException('Export cancelled', 'AbortError');
@@ -411,16 +433,26 @@ export async function runClientExport(
       vid.playsInline = true;
       vid.preload = 'auto';
       vid.crossOrigin = 'anonymous';
-      // Route audio exclusively through exportAudioCtx -> exportAudioDest (silent locally, recorded cleanly)
+      // Route video audio exclusively through exportAudioCtx -> MediaStreamDestination
       vid.muted = !exportAudioCtx || !exportAudioDest;
+      vid.volume = 1;
       vid.load();
       exportVideoMap.set(assetId, vid);
+
+      // Find the first clip referencing this asset in range to pre-seek cleanly
+      const firstClip = rangeVideoClips
+        .filter((c) => c.assetId === assetId)
+        .sort((a, b) => a.startTime - b.startTime)[0];
 
       if (exportAudioCtx && exportAudioDest) {
         try {
           const srcNode = exportAudioCtx.createMediaElementSource(vid);
           const gainNode = exportAudioCtx.createGain();
-          gainNode.gain.value = 0;
+          const activeAtStart =
+            firstClip && startTime >= firstClip.startTime && startTime < firstClip.startTime + firstClip.duration;
+          gainNode.gain.value = activeAtStart
+            ? computeClipEffectiveGain(firstClip, state, anyAudioSoloInit)
+            : 0;
           srcNode.connect(gainNode);
           gainNode.connect(exportAudioDest);
           videoGainNodes.set(assetId, gainNode);
@@ -429,10 +461,6 @@ export async function runClientExport(
         }
       }
 
-      // Find the first clip referencing this asset in range to pre-seek cleanly
-      const firstClip = rangeVideoClips
-        .filter((c) => c.assetId === assetId)
-        .sort((a, b) => a.startTime - b.startTime)[0];
       const initialMediaTime = firstClip
         ? firstClip.startTime <= startTime
           ? computeClipMediaTime(firstClip, startTime)
@@ -441,9 +469,10 @@ export async function runClientExport(
       await seekVideoAndWait(vid, initialMediaTime, 3000);
     }
 
-    // Prepare standalone audio tracks (decoded files or synth presets) into exportAudioDest
+    // Prepare standalone audio tracks (decoded files cached by assetId + built-in synth/TTS presets) into exportAudioDest
     if (exportAudioCtx && exportAudioDest && rangeAudioClips.length > 0) {
       const anyAudioSolo = state.tracks.some((t) => t.type === 'audio' && t.solo);
+      const decodedAudioCache = new Map<string, AudioBuffer | null>();
       for (const aClip of rangeAudioClips) {
         const asset = state.assets.find((a) => a.id === aClip.assetId);
         if (!asset || asset.offline) continue;
@@ -451,7 +480,20 @@ export async function runClientExport(
         if (gainVal <= 0.001) continue;
 
         let audioBuf: AudioBuffer | null = null;
-        if (asset.src && !asset.src.startsWith('synth://') && (asset.fileSizeBytes ?? 0) <= 48 * 1024 * 1024) {
+        if (decodedAudioCache.has(asset.id)) {
+          audioBuf = decodedAudioCache.get(asset.id) ?? null;
+        } else if (asset.audioSynthPreset) {
+          try {
+            audioBuf = await audioEngine.loadBuffer(asset);
+          } catch {
+            audioBuf = null;
+          }
+          decodedAudioCache.set(asset.id, audioBuf);
+        } else if (
+          asset.src &&
+          !asset.src.startsWith('synth://') &&
+          (asset.fileSizeBytes ?? 0) <= 512 * 1024 * 1024
+        ) {
           try {
             const resp = await fetch(asset.src);
             const ab = await resp.arrayBuffer();
@@ -459,25 +501,23 @@ export async function runClientExport(
           } catch {
             audioBuf = null;
           }
+          decodedAudioCache.set(asset.id, audioBuf);
         }
+
         if (audioBuf) {
+          const schedule = computeClipAudioSchedule(aClip, startTime, endTime, audioBuf.duration);
+          if (!schedule) continue;
           const src = exportAudioCtx.createBufferSource();
           src.buffer = audioBuf;
-          src.playbackRate.value = Math.max(0.25, Math.min(4, aClip.speed));
+          src.playbackRate.value = schedule.playbackRate;
           const g = exportAudioCtx.createGain();
           g.gain.value = gainVal;
           src.connect(g);
           g.connect(exportAudioDest);
-          const delayFromStart = Math.max(0, aClip.startTime - startTime);
-          const clipLocalOffset = Math.max(0, startTime - aClip.startTime);
-          const mediaOffset = Math.max(
-            0,
-            Math.min(audioBuf.duration - 0.05, aClip.sourceOffset + clipLocalOffset * aClip.speed)
-          );
-          const playDur = Math.max(0.05, Math.min(aClip.duration - clipLocalOffset, endTime - Math.max(startTime, aClip.startTime)));
-          const baseWhen = exportAudioCtx.currentTime + 0.06 + delayFromStart;
+          const baseWhen = exportAudioCtx.currentTime + 0.05 + schedule.when;
           try {
-            src.start(baseWhen, mediaOffset, playDur);
+            src.start(baseWhen, schedule.offset);
+            src.stop(baseWhen + schedule.outputDuration);
             scheduledAudioSources.push(src);
           } catch {}
         }
@@ -710,6 +750,11 @@ export async function runClientExport(
     };
   } finally {
     disposeExportVideos(exportVideoMap);
+    if (keepAliveSource) {
+      try {
+        keepAliveSource.stop();
+      } catch {}
+    }
     for (const s of scheduledAudioSources) {
       try {
         s.stop();

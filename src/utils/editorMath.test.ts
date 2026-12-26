@@ -36,8 +36,12 @@ import {
   selectSupportedExportFormat,
 } from './exportEngine';
 import {
+  AUDIO_CHUNK_FRAMES,
+  buildPlanarAudioChunk,
+  computeClipAudioSchedule,
   formatEtaSeconds,
   resolveEffectiveExportEngine,
+  selectAudioEncoderConfigs,
   selectH264CodecCandidates,
 } from './webCodecsExporter';
 import { computeWaveformPeaksSync, mediaWorkerPool } from './workerPool';
@@ -488,6 +492,62 @@ test('mediaWorkerPool computes waveform peaks, silences, beats, and scene cuts a
   );
   assert.deepEqual(cuts, [2]);
 });
+
+test('WebCodecs audio encoder config, OfflineAudioContext clip scheduler, and f32-planar packing', () => {
+  assert.equal(AUDIO_CHUNK_FRAMES, 1024);
+
+  const mp4AudioCfgs = selectAudioEncoderConfigs(48000, true);
+  assert.equal(mp4AudioCfgs[0].codec, 'mp4a.40.2');
+  assert.equal(mp4AudioCfgs[0].sampleRate, 48000);
+  assert.equal(mp4AudioCfgs[0].numberOfChannels, 2);
+  assert.equal(mp4AudioCfgs[0].bitrate, 128_000);
+  assert.ok(mp4AudioCfgs.some((c) => c.codec === 'opus' && c.sampleRate === 48000));
+
+  const webmAudioCfgs = selectAudioEncoderConfigs(48000, false);
+  assert.equal(webmAudioCfgs[0].codec, 'opus');
+
+  // Clip overlapping In/Out range [2, 8]: clip starts at 1, duration 10, sourceOffset 0.5, speed 2x
+  const sched = computeClipAudioSchedule(
+    { startTime: 1, duration: 10, sourceOffset: 0.5, speed: 2 },
+    2,
+    8,
+    30
+  );
+  assert.ok(sched !== null);
+  assert.equal(sched!.when, 0);
+  assert.equal(sched!.offset, 2.5); // 0.5 + (2 - 1) * 2
+  assert.equal(sched!.outputDuration, 6);
+  assert.equal(sched!.playbackRate, 2);
+
+  // Clip starting after rangeStart
+  const delayed = computeClipAudioSchedule(
+    { startTime: 4, duration: 5, sourceOffset: 1, speed: 1 },
+    1,
+    10,
+    20
+  );
+  assert.ok(delayed !== null);
+  assert.equal(delayed!.when, 3);
+  assert.equal(delayed!.offset, 1);
+  assert.equal(delayed!.outputDuration, 5);
+
+  // Non-overlapping clip returns null
+  assert.equal(
+    computeClipAudioSchedule({ startTime: 10, duration: 4, sourceOffset: 0, speed: 1 }, 0, 5, 10),
+    null
+  );
+
+  // Planar packing: [L0, L1, L2, R0, R1, R2]
+  const left = new Float32Array([0.1, 0.2, 0.3, 0.4, 0.5]);
+  const right = new Float32Array([-0.1, -0.2, -0.3, -0.4, -0.5]);
+  const packed = buildPlanarAudioChunk(left, right, 1, 3);
+  assert.equal(packed.length, 6);
+  assert.ok(Math.abs(packed[0] - 0.2) < 1e-6);
+  assert.ok(Math.abs(packed[2] - 0.4) < 1e-6);
+  assert.ok(Math.abs(packed[3] - -0.2) < 1e-6);
+  assert.ok(Math.abs(packed[5] - -0.4) < 1e-6);
+});
+
 
 
 
